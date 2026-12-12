@@ -26,41 +26,78 @@ def qapp():
 
 
 def test_main_window_init(qapp):
-    """Test window creation, tabs existence, and initial state."""
+    """Test window creation, tabs existence, new medical/TDA controls, and initial state."""
     window = MainWindow()
     assert window.tabs.count() == 3
     assert window.tabs.tabText(0).startswith("1.")
     assert window.tabs.tabText(1).startswith("2.")
     assert window.tabs.tabText(2).startswith("3.")
+    assert hasattr(window, "chk_baseline")
+    assert hasattr(window, "combo_gain")
+    assert hasattr(window, "chk_show_rpeaks")
+    assert hasattr(window, "chk_overlay_ref")
+    assert hasattr(window, "lbl_hrv_summary")
+    assert window.table_metrics.columnCount() == 9
+    assert window.batch_table.columnCount() == 24
+
     # Process initial sample loading
     window._load_initial_sample()
     qapp.processEvents()
     assert window.current_image_array is not None
     assert window.current_image_path is not None
-    window.thread_pool.waitForDone(2000)
+    window.thread_pool.waitForDone(3000)
     window.close()
 
 
 def test_export_utilities(tmp_path):
-    """Test figure export (PNG 300 DPI + SVG) and table export (CSV + XLSX)."""
+    """Test 2x3 figure export (PNG 300 DPI + SVG) and table export (CSV + two-sheet XLSX)."""
+    import openpyxl
+
     # Sample data
     t = np.linspace(0, 4 * np.pi, 200)
     sig = np.sin(t)
     cloud = np.column_stack([sig[:-2], sig[1:-1], sig[2:]])
+    ref_cloud = cloud * 0.9
     dgms = [np.array([[0.0, 1.0], [0.0, 0.5]]), np.array([[0.2, 0.8]])]
     metrics = {
         "max_h1_persistence": 0.6,
         "mean_h1_persistence": 0.6,
+        "significant_h1_count": 1.0,
+        "total_h1_persistence": 0.6,
         "persistent_entropy_h0": 0.693,
         "persistent_entropy_h1": 0.0,
         "h1_l2_norm": 0.6,
-        "wasserstein_distance": 0.0,
-        "bottleneck_distance": 0.0,
+        "wasserstein_distance": 0.05,
+        "bottleneck_distance": 0.05,
+    }
+    hrv_metrics = {
+        "r_peaks": np.array([25, 75, 125, 175]),
+        "R_peaks_count": 4,
+        "HR_mean": 75.0,
+        "HR_min": 74.0,
+        "HR_max": 76.0,
+        "Mean_RR": 800.0,
+        "SDNN": 10.5,
+        "RMSSD": 12.3,
+        "pNN50": 0.0,
+        "CV_RR": 1.31,
+        "R_amp_mV": 1.02,
     }
 
-    # 1. Figure export
+    # 1. Figure export (with R-peaks and reference overlay)
     base_fig = str(tmp_path / "test_report_fig")
-    res_fig = export_figure_publication(sig, cloud, dgms, metrics, base_fig, dpi=300)
+    res_fig = export_figure_publication(
+        sig,
+        cloud,
+        dgms,
+        metrics,
+        base_fig,
+        dpi=300,
+        hrv_metrics=hrv_metrics,
+        reference_cloud=ref_cloud,
+        overlay_reference=True,
+        fs=250.0,
+    )
     assert os.path.isfile(res_fig["png"])
     assert os.path.isfile(res_fig["svg"])
     assert os.path.getsize(res_fig["png"]) > 10000
@@ -69,13 +106,25 @@ def test_export_utilities(tmp_path):
     # 2. Table export
     data_rows = [
         {
-            "Источник": "ЭКГ(1).png",
+            "Источник": "synthetic:normal",
             "Участок (ROI)": "Норма",
             "Метод": "Витерби",
             "τ": 6,
             "d": 3,
+            "R-пиков": 6,
+            "ЧСС ср (уд/мин)": 75.0,
+            "ЧСС мин (уд/мин)": 73.5,
+            "ЧСС макс (уд/мин)": 76.5,
+            "Mean RR (мс)": 800.0,
+            "SDNN (мс)": 12.4,
+            "RMSSD (мс)": 14.1,
+            "pNN50 (%)": 0.0,
+            "CV_RR (%)": 1.55,
+            "Ампл. R (мВ)": 1.05,
             "Max H1": 0.8543,
             "Mean H1": 0.1234,
+            "Значимых H1": 2,
+            "Сумма H1": 1.45,
             "Энтропия H0": 5.4321,
             "Энтропия H1": 3.1415,
             "H1 L2-норма": 1.2345,
@@ -89,29 +138,72 @@ def test_export_utilities(tmp_path):
     assert os.path.isfile(csv_path)
     assert os.path.getsize(csv_path) > 50
 
+    passport = {
+        "tau": 6,
+        "dimension": 3,
+        "px_per_mm": 10.0,
+        "paper_speed_mm_per_s": 25.0,
+        "amplitude_mm_per_mv": 10.0,
+        "method": "Витерби (DP)",
+        "remove_baseline": "Включено (0.5 Гц)",
+        "brightness_threshold": 50.0,
+        "smoothing_window": 11,
+        "reference_label": "Норма (ROI #1)",
+        "aaft_executed": True,
+        "aaft_metric": "max_h1_persistence",
+        "aaft_n_surrogates": 20,
+        "aaft_z_score": 4.25,
+        "aaft_p_value": 2.1e-5,
+    }
     xlsx_path = str(tmp_path / "test_table.xlsx")
-    export_table_xlsx(data_rows, xlsx_path)
+    export_table_xlsx(data_rows, xlsx_path, experiment_passport=passport)
     assert os.path.isfile(xlsx_path)
     assert os.path.getsize(xlsx_path) > 1000
+
+    wb = openpyxl.load_workbook(xlsx_path)
+    assert wb.sheetnames == ["Результаты", "Паспорт эксперимента"]
+    ws_res = wb["Результаты"]
+    assert isinstance(ws_res.cell(row=2, column=7).value, float)
+    assert ws_res.cell(row=2, column=6).value == 6
+    ws_pass = wb["Паспорт эксперимента"]
+    pass_text = "\n".join(str(r[0]) + ":" + str(r[1]) for r in ws_pass.iter_rows(values_only=True))
+    assert "max_h1_persistence" in pass_text
+    assert "Норма (ROI #1)" in pass_text
 
 
 def test_batch_table_operations(qapp):
     """Test batch table insertion and clearing."""
     window = MainWindow()
-    row = {
-        "Источник": "test_ecg.png",
-        "Участок (ROI)": "ROI #1",
-        "Метод": "Витерби",
-        "τ": 6,
-        "d": 3,
-        "Max H1": 0.5,
-        "Mean H1": 0.2,
-        "Энтропия H0": 1.0,
-        "Энтропия H1": 0.5,
-        "H1 L2-норма": 0.3,
-        "Вассерштейн": 0.0,
-        "Боттлнек": 0.0,
-    }
+    row = window._build_batch_row(
+        src="test_ecg.png",
+        roi_name="ROI #1",
+        method_label="Витерби",
+        tau=6,
+        dim=3,
+        metrics_dict={
+            "max_h1_persistence": 0.5,
+            "mean_h1_persistence": 0.2,
+            "significant_h1_count": 2.0,
+            "total_h1_persistence": 0.7,
+            "persistent_entropy_h0": 1.0,
+            "persistent_entropy_h1": 0.5,
+            "h1_l2_norm": 0.3,
+            "wasserstein_distance": 0.0,
+            "bottleneck_distance": 0.0,
+        },
+        hrv_dict={
+            "R_peaks_count": 5,
+            "HR_mean": 75.0,
+            "HR_min": 72.0,
+            "HR_max": 78.0,
+            "Mean_RR": 800.0,
+            "SDNN": 12.0,
+            "RMSSD": 14.0,
+            "pNN50": 0.0,
+            "CV_RR": 1.5,
+            "R_amp_mV": 1.0,
+        },
+    )
     window.batch_dataset_rows.append(row)
     window._insert_row_into_batch_table(row)
     assert window.batch_table.rowCount() == 1

@@ -14,10 +14,14 @@ from core.digitizer import (
     extract_signal_viterbi,
     generate_synthetic_ecg,
     evaluate_digitization,
+    remove_baseline_wander,
 )
 from core.embedding import takens_embedding, compute_ami, compute_fnn
+from core.hrv_metrics import detect_r_peaks, compute_hrv_metrics
 from core.tda_engine import (
     compute_persistence,
+    compute_persistence_landscapes,
+    compute_betti_curves,
     get_diagram,
     persistent_entropy,
     get_all_metrics,
@@ -88,6 +92,96 @@ def test_calibration_params():
     assert np.isclose(cal.px_to_ms(250.0), 1000.0)
     # 100 px = 10 mm = 1.0 mV
     assert np.isclose(cal.px_to_mv(100.0), 1.0)
+    assert np.isclose(cal.fs, 250.0)
+
+
+def test_baseline_wander_removal():
+    """Verify baseline wander removal restores correlation with clean ECG."""
+    _, clean_sig, t = generate_synthetic_ecg(
+        ecg_type="normal_sinus", duration_s=6.0, fs=250, noise_level=0.0, add_grid=False
+    )
+    drift = 0.8 * np.sin(2.0 * np.pi * 0.2 * t) + 0.15 * t - 0.3
+    drifted = clean_sig + drift
+
+    corrected = remove_baseline_wander(drifted, fs=250.0, cutoff_hz=0.5)
+    ev = evaluate_digitization(clean_sig, corrected)
+    assert ev["pearson_r"] > 0.90
+
+
+def test_digitizer_calibrated_output():
+    """Verify calibrated mV signal tuple is returned when requested."""
+    img, _, _ = generate_synthetic_ecg(
+        ecg_type="normal_sinus", duration_s=3.0, fs=250, noise_level=0.0, add_grid=True
+    )
+    cal = CalibrationParams(px_per_mm=10.0, paper_speed_mm_per_s=25.0, amplitude_mm_per_mv=10.0)
+    sig_z, sig_mv = extract_signal_viterbi(
+        img, 0.0, 1.0, 0.05, 0.95, remove_baseline=True, calibration=cal, return_calibrated=True
+    )
+    assert len(sig_z) == len(sig_mv)
+    assert np.isclose(np.mean(sig_z), 0.0, atol=1e-6)
+    assert np.isclose(np.std(sig_z), 1.0, atol=1e-4)
+    assert 0.5 < float(np.max(sig_mv)) < 1.5
+
+
+def test_hrv_metrics_on_synthetic_sinus():
+    """Verify R-peak detection and HRV metrics on regular 75 bpm synthetic ECG."""
+    _, sig_mv, _ = generate_synthetic_ecg(
+        ecg_type="normal_sinus", duration_s=8.0, fs=250, noise_level=0.01, add_grid=False
+    )
+    sig_z = (sig_mv - np.mean(sig_mv)) / (np.std(sig_mv) + 1e-8)
+    hrv = compute_hrv_metrics(sig_z, fs=250.0, signal_mv=sig_mv)
+
+    assert hrv["R_peaks_count"] >= 8
+    assert np.isclose(hrv["HR_mean"], 75.0, atol=3.0)
+    assert np.isclose(hrv["Mean_RR"], 800.0, atol=25.0)
+    assert hrv["SDNN"] < 20.0
+    assert hrv["RMSSD"] < 20.0
+    assert hrv["pNN50"] == 0.0
+    assert hrv["CV_RR"] < 3.0
+    assert 0.6 < hrv["R_amp_mV"] < 1.3
+
+
+def test_hrv_metrics_on_afib_variability():
+    """Verify irregular rhythm yields elevated SDNN and CV_RR."""
+    _, sig_mv, _ = generate_synthetic_ecg(
+        ecg_type="afib", duration_s=10.0, fs=250, noise_level=0.01, add_grid=False
+    )
+    sig_z = (sig_mv - np.mean(sig_mv)) / (np.std(sig_mv) + 1e-8)
+    hrv = compute_hrv_metrics(sig_z, fs=250.0, signal_mv=sig_mv)
+
+    assert hrv["R_peaks_count"] >= 6
+    assert hrv["SDNN"] > 15.0
+    assert hrv["CV_RR"] > 2.0
+
+
+def test_hrv_edge_cases():
+    """Verify graceful NaN handling for flat signals and <3 R-peaks."""
+    flat = np.zeros(300, dtype=np.float64)
+    hrv_flat = compute_hrv_metrics(flat, fs=250.0)
+    assert hrv_flat["R_peaks_count"] == 0
+    assert np.isnan(hrv_flat["HR_mean"])
+    assert np.isnan(hrv_flat["SDNN"])
+
+    # Single peak
+    one_peak = np.zeros(500, dtype=np.float64)
+    one_peak[200] = 5.0
+    hrv_one = compute_hrv_metrics(one_peak, fs=250.0, signal_mv=one_peak)
+    assert hrv_one["R_peaks_count"] == 1
+    assert np.isnan(hrv_one["Mean_RR"])
+    assert np.isnan(hrv_one["SDNN"])
+    assert np.isfinite(hrv_one["R_amp_mV"])
+
+    # Two peaks (Mean_RR & HR defined, SDNN/RMSSD/pNN50 NaN)
+    two_peaks = np.zeros(500, dtype=np.float64)
+    two_peaks[100] = 5.0
+    two_peaks[300] = 5.0
+    hrv_two = compute_hrv_metrics(two_peaks, fs=250.0, signal_mv=two_peaks)
+    assert hrv_two["R_peaks_count"] == 2
+    assert np.isclose(hrv_two["Mean_RR"], 800.0, atol=1e-6)
+    assert np.isclose(hrv_two["HR_mean"], 75.0, atol=1e-6)
+    assert np.isnan(hrv_two["SDNN"])
+    assert np.isnan(hrv_two["RMSSD"])
+    assert np.isnan(hrv_two["pNN50"])
 
 
 # ---------------------------------------------------------------------------
@@ -179,6 +273,8 @@ def test_metric_registry():
     expected_metrics = [
         "max_h1_persistence",
         "mean_h1_persistence",
+        "significant_h1_count",
+        "total_h1_persistence",
         "persistent_entropy_h0",
         "persistent_entropy_h1",
         "h1_l2_norm",
@@ -187,6 +283,41 @@ def test_metric_registry():
     ]
     for m in expected_metrics:
         assert m in metrics, f"Metric '{m}' not found in registry"
+
+
+def test_new_tda_metrics_landscapes_betti():
+    """Verify significant_h1_count, total_h1_persistence, landscapes, and Betti curves."""
+    theta = np.linspace(0, 2 * np.pi, 80, endpoint=False)
+    circle = np.column_stack([np.cos(theta), np.sin(theta)])
+    res = compute_persistence(circle, maxdim=1)
+    dgms = res["dgms"]
+
+    sig_cnt = compute_metric("significant_h1_count", dgms=dgms)
+    tot_h1 = compute_metric("total_h1_persistence", dgms=dgms)
+    max_h1 = compute_metric("max_h1_persistence", dgms=dgms)
+    assert sig_cnt >= 1.0
+    assert tot_h1 >= max_h1 > 0.5
+
+    # Landscapes on H1
+    t_grid, landscapes = compute_persistence_landscapes(dgms[1], num_landscapes=4, resolution=120)
+    assert t_grid.shape == (120,)
+    assert landscapes.shape == (4, 120)
+    assert np.all(landscapes >= 0.0)
+    assert np.max(landscapes[0]) > 0.0
+
+    # Empty diagram edge case
+    t_empty, l_empty = compute_persistence_landscapes(np.empty((0, 2)), num_landscapes=3, resolution=50)
+    assert t_empty.shape == (50,)
+    assert l_empty.shape == (3, 50)
+    assert np.all(l_empty == 0.0)
+
+    # Betti curves
+    eps_grid, b0, b1 = compute_betti_curves(dgms, resolution=150)
+    assert eps_grid.shape == (150,)
+    assert b0.shape == (150,)
+    assert b1.shape == (150,)
+    assert b0[0] >= 1
+    assert np.max(b1) >= 1
 
 
 def test_persistent_entropy_nonnegative():

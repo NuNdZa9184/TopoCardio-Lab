@@ -201,6 +201,138 @@ def bottleneck_distance_metric(
     return float(persim_bottleneck(d1, d2))
 
 
+@register_metric("significant_h1_count",
+                  description="Number of significant H1 cycles above noise threshold")
+def significant_h1_count(
+    dgms: list[np.ndarray],
+    threshold: float | None = None,
+    relative_threshold: float = 0.25,
+    **_kw,
+) -> float:
+    """Count H1 cycles whose lifetime exceeds *threshold* (or relative fraction of Max H1)."""
+    if len(dgms) <= 1:
+        return 0.0
+    lt = _lifetimes(dgms[1])
+    lt = lt[lt > 0]
+    if lt.size == 0:
+        return 0.0
+    thr = max(float(lt.max()) * relative_threshold, 1e-6) if threshold is None else float(threshold)
+    return float(np.sum(lt >= thr))
+
+
+@register_metric("total_h1_persistence",
+                  description="Sum of finite H1 lifetimes")
+def total_h1_persistence(dgms: list[np.ndarray], **_kw) -> float:
+    """Return total persistence (sum of finite lifetimes) for H1."""
+    if len(dgms) <= 1:
+        return 0.0
+    lt = _lifetimes(dgms[1])
+    lt = lt[lt > 0]
+    return float(np.sum(lt)) if lt.size > 0 else 0.0
+
+
+# ---------------------------------------------------------------------------
+# Persistence Landscapes & Betti Curves
+# ---------------------------------------------------------------------------
+
+def compute_persistence_landscapes(
+    dgm: np.ndarray,
+    num_landscapes: int = 5,
+    resolution: int = 200,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute the first *num_landscapes* persistence landscape functions on a uniform grid.
+
+    Parameters
+    ----------
+    dgm : np.ndarray, shape (n_features, 2)
+        Persistence diagram (typically H1).
+    num_landscapes : int
+        Number of landscape layers k = 1 .. num_landscapes.
+    resolution : int
+        Number of grid points along filtration parameter t.
+
+    Returns
+    -------
+    t_grid : np.ndarray, shape (resolution,)
+    landscapes : np.ndarray, shape (num_landscapes, resolution)
+    """
+    fin = _filter_finite(dgm)
+    if fin.ndim == 2 and fin.shape[0] > 0:
+        fin = fin[fin[:, 1] > fin[:, 0]]
+    else:
+        fin = np.empty((0, 2), dtype=np.float64)
+
+    if fin.shape[0] == 0:
+        return (
+            np.linspace(0.0, 1.0, resolution, dtype=np.float64),
+            np.zeros((num_landscapes, resolution), dtype=np.float64),
+        )
+
+    t_min = float(np.min(fin[:, 0]))
+    t_max = float(np.max(fin[:, 1]))
+    if t_max <= t_min:
+        t_max = t_min + 1.0
+
+    t_grid = np.linspace(t_min, t_max, resolution, dtype=np.float64)
+    # Tent functions: Lambda_i(t) = max(0, min(t - b_i, d_i - t))
+    tents = np.maximum(
+        0.0,
+        np.minimum(t_grid[None, :] - fin[:, 0:1], fin[:, 1:2] - t_grid[None, :]),
+    )
+    sorted_tents = np.sort(tents, axis=0)[::-1]
+
+    landscapes = np.zeros((num_landscapes, resolution), dtype=np.float64)
+    k_copy = min(num_landscapes, sorted_tents.shape[0])
+    landscapes[:k_copy, :] = sorted_tents[:k_copy, :]
+    return t_grid, landscapes
+
+
+def compute_betti_curves(
+    dgms: list[np.ndarray],
+    resolution: int = 200,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute Betti-0 and Betti-1 curves across a uniform filtration radius grid.
+
+    Parameters
+    ----------
+    dgms : list[np.ndarray]
+        Persistence diagrams [H0, H1, ...].
+    resolution : int
+        Number of filtration grid samples.
+
+    Returns
+    -------
+    eps_grid : np.ndarray, shape (resolution,)
+    betti_0 : np.ndarray, shape (resolution,), dtype int64
+    betti_1 : np.ndarray, shape (resolution,), dtype int64
+    """
+    max_vals = []
+    for k in (0, 1):
+        if len(dgms) > k:
+            fin = _filter_finite(dgms[k])
+            if fin.ndim == 2 and fin.shape[0] > 0:
+                max_vals.append(float(np.max(fin[:, 1])))
+
+    eps_max = max(max_vals) if max_vals else 1.0
+    if eps_max <= 0.0:
+        eps_max = 1.0
+
+    eps_grid = np.linspace(0.0, eps_max * 1.05, resolution, dtype=np.float64)
+
+    def _betti_for_dim(dim_idx: int) -> np.ndarray:
+        if len(dgms) <= dim_idx:
+            return np.zeros(resolution, dtype=np.int64)
+        dgm = np.asarray(dgms[dim_idx], dtype=np.float64)
+        if dgm.ndim != 2 or dgm.shape[0] == 0:
+            return np.zeros(resolution, dtype=np.int64)
+        births = dgm[:, 0:1]
+        deaths = dgm[:, 1:2]
+        active = (births <= eps_grid[None, :]) & (eps_grid[None, :] < deaths)
+        return np.sum(active, axis=0).astype(np.int64)
+
+    return eps_grid, _betti_for_dim(0), _betti_for_dim(1)
+
+
 # ---------------------------------------------------------------------------
 # Takens embedding (local helper for surrogate tests)
 # ---------------------------------------------------------------------------

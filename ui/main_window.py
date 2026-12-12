@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.opengl import GLScatterPlotItem, GLViewWidget
-from PySide6.QtCore import QThreadPool, QTimer, Qt, Slot
+from PySide6.QtCore import QThread, QThreadPool, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -62,9 +62,13 @@ from core.datasets import (
 from core.digitizer import (
     CalibrationParams,
     evaluate_digitization,
+    extract_signal_columnwise,
+    extract_signal_viterbi,
     generate_synthetic_ecg,
+    remove_baseline_wander,
 )
 from core.embedding import compute_ami, compute_fnn, takens_embedding
+from core.hrv_metrics import compute_hrv_metrics
 from core.tda_engine import (
     compute_metric,
     compute_persistence,
@@ -105,13 +109,24 @@ class MainWindow(QMainWindow):
         self.current_image_path: Optional[str] = None
         self.current_image_array: Optional[np.ndarray] = None
         self.current_signal: Optional[np.ndarray] = None
+        self.current_signal_mv: Optional[np.ndarray] = None
+        self.current_raw_mitbih_mv: Optional[np.ndarray] = None
+        self.current_fs: float = 250.0
+        self.current_signal_is_mitbih: bool = False
         self.current_cloud: Optional[np.ndarray] = None
         self.current_dgms: Optional[List[np.ndarray]] = None
         self.current_metrics: Dict[str, float] = {}
+        self.current_hrv: Dict[str, Any] = {}
 
         # Reference standard (Norm) for distance metrics
         self.reference_dgms: Optional[List[np.ndarray]] = None
+        self.reference_cloud: Optional[np.ndarray] = None
         self.reference_label: str = "Не задан"
+
+        # AAFT surrogate test cache for experiment passport
+        self.last_surrogate_result: Optional[Dict[str, Any]] = None
+        self.last_surrogate_meta: Dict[str, Any] = {}
+        self._batch_thread: Optional[QThread] = None
 
         # Calibration
         self.calibration = CalibrationParams()
@@ -274,6 +289,12 @@ class MainWindow(QMainWindow):
         self.spin_smooth.setValue(11)
         self.spin_smooth.valueChanged.connect(self._trigger_reanalysis)
         form1.addRow("Окно фильтра:", self.spin_smooth)
+
+        self.chk_baseline = QCheckBox("Удаление дрейфа изолинии")
+        self.chk_baseline.setChecked(True)
+        self.chk_baseline.setToolTip("High-pass фильтр Баттерворта (0.5 Гц) для устранения наклона и волны бумаги")
+        self.chk_baseline.toggled.connect(self._on_baseline_toggled)
+        form1.addRow(self.chk_baseline)
         params_layout.addLayout(form1)
 
         # Column 2: Embedding
@@ -306,6 +327,12 @@ class MainWindow(QMainWindow):
         self.combo_speed.addItems(["25 мм/с", "50 мм/с"])
         self.combo_speed.currentIndexChanged.connect(self._on_calibration_changed)
         form2.addRow("Скорость:", self.combo_speed)
+
+        self.combo_gain = QComboBox()
+        self.combo_gain.addItems(["5 мм/мВ", "10 мм/мВ", "20 мм/мВ"])
+        self.combo_gain.setCurrentIndex(1)
+        self.combo_gain.currentIndexChanged.connect(self._on_calibration_changed)
+        form2.addRow("Усиление:", self.combo_gain)
         params_layout.addLayout(form2)
 
         left_layout.addWidget(params_group)
@@ -327,7 +354,28 @@ class MainWindow(QMainWindow):
         self.signal_plot_widget.setLabel("left", "Амплитуда (Z-score)")
         self.signal_plot_widget.showGrid(x=True, y=True, alpha=0.3)
         self.signal_curve = self.signal_plot_widget.plot(pen=pg.mkPen("#00ccff", width=1.5))
+        self.r_peaks_scatter = pg.ScatterPlotItem(
+            size=9,
+            symbol="t",
+            pen=pg.mkPen("#ffffff", width=1),
+            brush=pg.mkBrush("#ff3333"),
+            name="R-пики",
+        )
+        self.signal_plot_widget.addItem(self.r_peaks_scatter)
         sig_layout.addWidget(self.signal_plot_widget)
+
+        # R-peaks toggle & HRV summary strip
+        hrv_bar = QHBoxLayout()
+        self.chk_show_rpeaks = QCheckBox("Показать R-пики")
+        self.chk_show_rpeaks.setChecked(True)
+        self.chk_show_rpeaks.toggled.connect(self._update_r_peaks_overlay)
+        hrv_bar.addWidget(self.chk_show_rpeaks)
+
+        self.lbl_hrv_summary = QLabel("R-пиков: — | ЧСС: — уд/мин | SDNN: — мс | RMSSD: — мс | Ампл. R: — мВ")
+        self.lbl_hrv_summary.setStyleSheet("color: #38bdf8; font-weight: 600;")
+        hrv_bar.addWidget(self.lbl_hrv_summary)
+        hrv_bar.addStretch()
+        sig_layout.addLayout(hrv_bar)
         right_layout.addWidget(sig_group, stretch=1)
 
         # Middle Right: Split 3D Attractor and Persistence Diagram
@@ -341,6 +389,8 @@ class MainWindow(QMainWindow):
         try:
             self.gl_view = GLViewWidget()
             self.gl_view.setCameraPosition(distance=10, elevation=25, azimuth=45)
+            self.gl_ref_scatter = GLScatterPlotItem()
+            self.gl_view.addItem(self.gl_ref_scatter)
             self.gl_scatter = GLScatterPlotItem()
             self.gl_view.addItem(self.gl_scatter)
             attractor_layout.addWidget(self.gl_view)
@@ -352,11 +402,18 @@ class MainWindow(QMainWindow):
             self.gl_fallback_plot.setLabel("left", "x(t+τ)")
             attractor_layout.addWidget(self.gl_fallback_plot)
 
-        # Auto-rotation checkbox
+        # Auto-rotation & Reference overlay checkboxes
         h_rot = QHBoxLayout()
         self.chk_rotate = QCheckBox("Вращение 3D")
         self.chk_rotate.toggled.connect(self._toggle_rotation)
         h_rot.addWidget(self.chk_rotate)
+
+        self.chk_overlay_ref = QCheckBox("Наложить эталон")
+        self.chk_overlay_ref.setEnabled(False)
+        self.chk_overlay_ref.setToolTip("Сначала зафиксируйте эталон (Норма)")
+        self.chk_overlay_ref.toggled.connect(self._on_overlay_ref_toggled)
+        h_rot.addWidget(self.chk_overlay_ref)
+        h_rot.addStretch()
         attractor_layout.addLayout(h_rot)
 
         mid_splitter.addWidget(attractor_group)
@@ -391,14 +448,33 @@ class MainWindow(QMainWindow):
         metrics_layout = QVBoxLayout(metrics_group)
         metrics_layout.setContentsMargins(4, 4, 4, 4)
 
-        self.table_metrics = QTableWidget(1, 7)
-        self.table_metrics.setHorizontalHeaderLabels([
-            "Max H1", "Mean H1", "Энтропия H0", "Энтропия H1",
-            "H1 L2-норма", "Вассерштейн (к Норме)", "Боттлнек (к Норме)"
-        ])
-        self.table_metrics.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        live_headers = [
+            "Max H1", "Mean H1", "Значимых H1", "Сумма H1",
+            "Энтропия H0", "Энтропия H1", "H1 L2-норма",
+            "Вассерштейн", "Боттлнек",
+        ]
+        live_tooltips = [
+            "Максимальное время жизни цикла в H1",
+            "Среднее время жизни циклов в H1",
+            "Количество значимых циклов H1 выше шумового порога",
+            "Суммарная персистентность всех циклов H1",
+            "Персистентная энтропия H0",
+            "Персистентная энтропия H1",
+            "L2-норма персистентности циклов H1",
+            "Расстояние Вассерштейна до эталона (Норма)",
+            "Расстояние Боттлнека до эталона (Норма)",
+        ]
+        self.table_metrics = QTableWidget(1, len(live_headers))
+        self.table_metrics.setHorizontalHeaderLabels(live_headers)
+        for idx, tip in enumerate(live_tooltips):
+            item = self.table_metrics.horizontalHeaderItem(idx)
+            if item is not None:
+                item.setToolTip(tip)
+        self.table_metrics.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table_metrics.setHorizontalScrollMode(QTableWidget.ScrollPerPixel)
+        self.table_metrics.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.table_metrics.verticalHeader().setVisible(False)
-        self.table_metrics.setFixedHeight(65)
+        self.table_metrics.setFixedHeight(72)
         metrics_layout.addWidget(self.table_metrics)
 
         # Button to add to batch
@@ -555,14 +631,48 @@ class MainWindow(QMainWindow):
         main_layout.addLayout(top_bar)
 
         # Batch Table
-        self.batch_table = QTableWidget(0, 12)
         self.batch_headers = [
             "Источник", "Участок (ROI)", "Метод", "τ", "d",
-            "Max H1", "Mean H1", "Энтропия H0", "Энтропия H1",
-            "H1 L2-норма", "Вассерштейн", "Боттлнек"
+            "R-пиков", "ЧСС ср (уд/мин)", "ЧСС мин (уд/мин)", "ЧСС макс (уд/мин)",
+            "Mean RR (мс)", "SDNN (мс)", "RMSSD (мс)", "pNN50 (%)", "CV_RR (%)", "Ампл. R (мВ)",
+            "Max H1", "Mean H1", "Значимых H1", "Сумма H1",
+            "Энтропия H0", "Энтропия H1", "H1 L2-норма", "Вассерштейн", "Боттлнек",
         ]
+        batch_tooltips = [
+            "Имя файла скана или записи",
+            "Выделенная область интереса (ROI)",
+            "Алгоритм оцифровки кривой",
+            "Задержка вложения Такенса τ",
+            "Размерность вложения Такенса d",
+            "Количество обнаруженных R-пиков в окне ROI",
+            "Средняя частота сердечных сокращений (уд/мин)",
+            "Минимальная мгновенная ЧСС (уд/мин)",
+            "Максимальная мгновенная ЧСС (уд/мин)",
+            "Средний R-R интервал (мс)",
+            "Стандартное отклонение R-R интервалов (мс)",
+            "Корень из среднего квадратов разностей соседних R-R (мс)",
+            "Доля соседних R-R интервалов с разницей > 50 мс (%)",
+            "Коэффициент вариации R-R интервалов SDNN / Mean_RR * 100 (%)",
+            "Средняя амплитуда R-зубца относительно изолинии (мВ)",
+            "Максимальное время жизни цикла H1",
+            "Среднее время жизни циклов H1",
+            "Число значимых циклов H1 выше порога",
+            "Суммарная персистентность циклов H1",
+            "Персистентная энтропия H0",
+            "Персистентная энтропия H1",
+            "L2-норма персистентности H1",
+            "Расстояние Вассерштейна к эталону (Норма)",
+            "Расстояние Боттлнека к эталону (Норма)",
+        ]
+        self.batch_table = QTableWidget(0, len(self.batch_headers))
         self.batch_table.setHorizontalHeaderLabels(self.batch_headers)
+        for idx, tip in enumerate(batch_tooltips):
+            item = self.batch_table.horizontalHeaderItem(idx)
+            if item is not None:
+                item.setToolTip(tip)
         self.batch_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.batch_table.setHorizontalScrollMode(QTableWidget.ScrollPerPixel)
+        self.batch_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.batch_table.setAlternatingRowColors(True)
         main_layout.addWidget(self.batch_table, stretch=1)
 
@@ -685,12 +795,18 @@ class MainWindow(QMainWindow):
             width: 10px;
             margin: 0;
         }
-        QScrollBar::handle:vertical {
+        QScrollBar:horizontal {
+            background: #1a1c22;
+            height: 10px;
+            margin: 0;
+        }
+        QScrollBar::handle:vertical, QScrollBar::handle:horizontal {
             background: #333a48;
             min-height: 20px;
+            min-width: 20px;
             border-radius: 4px;
         }
-        QScrollBar::handle:vertical:hover {
+        QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {
             background: #475266;
         }
         QStatusBar {
@@ -924,12 +1040,21 @@ class MainWindow(QMainWindow):
         def on_success(full_sig, fs):
             self.progress_bar.setVisible(False)
             max_pts = int(duration_s * fs)
-            signal_slice = full_sig[:max_pts]
-            signal_slice = (signal_slice - np.mean(signal_slice)) / (np.std(signal_slice) + 1e-8)
+            raw_mv = full_sig[:max_pts].astype(np.float64)
+            sig_mv = (
+                remove_baseline_wander(raw_mv, fs=float(fs), cutoff_hz=0.5)
+                if self.chk_baseline.isChecked()
+                else (raw_mv - np.median(raw_mv))
+            )
+            signal_slice = (sig_mv - np.mean(sig_mv)) / (np.std(sig_mv) + 1e-8)
 
+            self.current_raw_mitbih_mv = raw_mv
+            self.current_signal_is_mitbih = True
+            self.current_fs = float(fs)
+            self.current_signal_mv = sig_mv
             self.current_signal = signal_slice
             self.current_image_path = f"MIT-BIH {record_name}"
-            self._update_signal_plot(signal_slice, fs=fs)
+            self._update_signal_plot(signal_slice, fs=float(fs))
             self._trigger_reembedding()
             self.status_bar.showMessage(f"MIT-BIH {record_name} загружен ({duration_s} с, {len(signal_slice)} отсчётов)")
 
@@ -1089,14 +1214,27 @@ class MainWindow(QMainWindow):
             brightness_threshold=thresh,
             smoothing_window=smooth,
             continuity_weight=0.01,
+            remove_baseline=self.chk_baseline.isChecked(),
+            calibration=self.calibration,
         )
 
         worker.signals.finished.connect(self._on_digitization_finished)
         worker.signals.error.connect(self._on_worker_error)
         self.thread_pool.start(worker)
 
-    def _on_digitization_finished(self, signal: np.ndarray) -> None:
+    def _on_digitization_finished(self, payload: Any) -> None:
         self.progress_bar.setVisible(False)
+        if isinstance(payload, dict):
+            signal = payload["signal"]
+            self.current_signal_mv = payload.get("signal_mv")
+            self.current_fs = float(payload.get("fs", self.calibration.fs))
+        else:
+            signal = payload
+            self.current_signal_mv = None
+            self.current_fs = self.calibration.fs
+
+        self.current_signal_is_mitbih = False
+        self.current_raw_mitbih_mv = None
         self.current_signal = signal
         self._update_signal_plot(signal)
         self._trigger_reembedding()
@@ -1111,6 +1249,7 @@ class MainWindow(QMainWindow):
             time_s = np.arange(len(signal)) / fs
             self.signal_curve.setData(time_s, signal)
             self.signal_plot_widget.setLabel("bottom", "Время (с)")
+        self._update_r_peaks_overlay()
 
     def _trigger_reembedding(self) -> None:
         """Run Takens embedding and Ripser persistence on current signal."""
@@ -1128,6 +1267,8 @@ class MainWindow(QMainWindow):
             delay=tau,
             dimension=dim,
             reference_dgms=self.reference_dgms,
+            signal_mv=self.current_signal_mv,
+            fs=self.current_fs,
         )
         worker.signals.finished.connect(self._on_analysis_finished)
         worker.signals.error.connect(self._on_worker_error)
@@ -1138,6 +1279,11 @@ class MainWindow(QMainWindow):
         self.current_cloud = result["cloud"]
         self.current_dgms = result["dgms"]
         self.current_metrics = result["metrics"]
+        self.current_hrv = result.get("hrv", {})
+
+        # Update R-peaks overlay and HRV summary
+        self._update_r_peaks_overlay()
+        self._update_hrv_summary(self.current_hrv)
 
         # Update 3D Attractor
         self._update_3d_attractor(self.current_cloud)
@@ -1162,33 +1308,114 @@ class MainWindow(QMainWindow):
     # Visualization Updates
     # -------------------------------------------------------------------------
 
+    def _update_r_peaks_overlay(self) -> None:
+        """Show or hide detected R-peak markers on the digitized signal plot."""
+        if (
+            not hasattr(self, "chk_show_rpeaks")
+            or not self.chk_show_rpeaks.isChecked()
+            or self.current_signal is None
+            or not self.current_hrv
+        ):
+            self.r_peaks_scatter.setData(x=[], y=[])
+            return
+
+        peaks = np.asarray(self.current_hrv.get("r_peaks", []), dtype=int)
+        peaks = peaks[(peaks >= 0) & (peaks < len(self.current_signal))]
+        if len(peaks) == 0:
+            self.r_peaks_scatter.setData(x=[], y=[])
+            return
+
+        if self.current_signal_is_mitbih and self.current_fs > 0.0:
+            x_coords = peaks / self.current_fs
+        else:
+            x_coords = np.array([self.calibration.px_to_ms(int(p)) for p in peaks], dtype=np.float64)
+        y_coords = self.current_signal[peaks]
+        self.r_peaks_scatter.setData(x=x_coords, y=y_coords)
+
+    def _update_hrv_summary(self, hrv: Dict[str, Any]) -> None:
+        """Update compact clinical HRV summary below the signal plot."""
+        if not hrv:
+            self.lbl_hrv_summary.setText("R-пиков: — | ЧСС: — уд/мин | SDNN: — мс | RMSSD: — мс | Ампл. R: — мВ")
+            return
+
+        cnt = hrv.get("R_peaks_count", 0)
+        hr = hrv.get("HR_mean", float("nan"))
+        sdnn = hrv.get("SDNN", float("nan"))
+        rmssd = hrv.get("RMSSD", float("nan"))
+        r_amp = hrv.get("R_amp_mV", float("nan"))
+
+        hr_txt = f"{hr:.1f}" if np.isfinite(hr) else "—"
+        sdnn_txt = f"{sdnn:.1f}" if np.isfinite(sdnn) else "—"
+        rmssd_txt = f"{rmssd:.1f}" if np.isfinite(rmssd) else "—"
+        amp_txt = f"{r_amp:.2f}" if np.isfinite(r_amp) else "—"
+
+        self.lbl_hrv_summary.setText(
+            f"R-пиков: {cnt} | ЧСС: {hr_txt} уд/мин | SDNN: {sdnn_txt} мс | RMSSD: {rmssd_txt} мс | Ампл. R: {amp_txt} мВ"
+        )
+
+    def _on_overlay_ref_toggled(self, _checked: bool) -> None:
+        if self.current_cloud is not None:
+            self._update_3d_attractor(self.current_cloud)
+
+    def _to_3d_points(self, cloud: np.ndarray) -> np.ndarray:
+        n_pts = len(cloud)
+        if n_pts == 0:
+            return np.empty((0, 3), dtype=np.float64)
+        if cloud.shape[1] >= 3:
+            return cloud[:, :3]
+        return np.column_stack([cloud[:, 0], cloud[:, 1], np.zeros(n_pts)])
+
     def _update_3d_attractor(self, cloud: np.ndarray) -> None:
+        overlay = (
+            hasattr(self, "chk_overlay_ref")
+            and self.chk_overlay_ref.isChecked()
+            and self.reference_cloud is not None
+            and len(self.reference_cloud) > 0
+        )
+
         if not self.has_opengl:
             # 2D fallback
             self.gl_fallback_plot.clear()
-            self.gl_fallback_plot.plot(cloud[:, 0], cloud[:, 1], pen=pg.mkPen("#3388ff", width=1))
+            if overlay:
+                self.gl_fallback_plot.plot(
+                    self.reference_cloud[:, 0],
+                    self.reference_cloud[:, 1],
+                    pen=pg.mkPen(QColor(96, 165, 250, 110), width=1),
+                    name="Эталон (Норма)",
+                )
+                self.gl_fallback_plot.plot(
+                    cloud[:, 0],
+                    cloud[:, 1],
+                    pen=pg.mkPen("#ff4444", width=1.4),
+                    name="Текущий ROI",
+                )
+            else:
+                self.gl_fallback_plot.plot(cloud[:, 0], cloud[:, 1], pen=pg.mkPen("#3388ff", width=1))
             return
 
         n_pts = len(cloud)
         if n_pts == 0:
             return
 
-        # Prepare 3D coordinates (pad with 0 if d=2)
-        if cloud.shape[1] >= 3:
-            pts = cloud[:, :3]
+        pts = self._to_3d_points(cloud)
+
+        if overlay:
+            ref_pts = self._to_3d_points(self.reference_cloud)
+            ref_colors = np.tile(np.array([0.45, 0.72, 0.92, 0.35]), (len(ref_pts), 1))
+            self.gl_ref_scatter.setData(pos=ref_pts, color=ref_colors, size=3.5, pxMode=True)
+
+            cur_colors = np.tile(np.array([1.0, 0.25, 0.25, 0.90]), (n_pts, 1))
+            self.gl_scatter.setData(pos=pts, color=cur_colors, size=4.5, pxMode=True)
         else:
-            pts = np.column_stack([cloud[:, 0], cloud[:, 1], np.zeros(n_pts)])
-
-        # Time gradient colors: Viridis/plasma-like transition
-        t_norm = np.linspace(0, 1, n_pts)
-        colors = np.zeros((n_pts, 4))
-        # Blue -> Cyan -> Yellow -> Red gradient
-        colors[:, 0] = t_norm
-        colors[:, 1] = np.sin(np.pi * t_norm)
-        colors[:, 2] = 1.0 - t_norm
-        colors[:, 3] = 0.8  # alpha
-
-        self.gl_scatter.setData(pos=pts, color=colors, size=4.0, pxMode=True)
+            self.gl_ref_scatter.setData(pos=np.empty((0, 3)))
+            # Time gradient colors: Blue -> Cyan -> Yellow -> Red
+            t_norm = np.linspace(0, 1, n_pts)
+            colors = np.zeros((n_pts, 4))
+            colors[:, 0] = t_norm
+            colors[:, 1] = np.sin(np.pi * t_norm)
+            colors[:, 2] = 1.0 - t_norm
+            colors[:, 3] = 0.8
+            self.gl_scatter.setData(pos=pts, color=colors, size=4.0, pxMode=True)
 
     def _rotate_3d_view(self) -> None:
         if self.has_opengl:
@@ -1224,22 +1451,54 @@ class MainWindow(QMainWindow):
 
     def _update_metrics_table(self, metrics: Dict[str, float]) -> None:
         keys = [
-            "max_h1_persistence", "mean_h1_persistence", "persistent_entropy_h0",
-            "persistent_entropy_h1", "h1_l2_norm", "wasserstein_distance", "bottleneck_distance"
+            "max_h1_persistence", "mean_h1_persistence", "significant_h1_count",
+            "total_h1_persistence", "persistent_entropy_h0", "persistent_entropy_h1",
+            "h1_l2_norm", "wasserstein_distance", "bottleneck_distance",
         ]
         for col, k in enumerate(keys):
             val = metrics.get(k, float("nan"))
-            txt = f"{val:.4f}" if np.isfinite(val) else "—"
+            if not np.isfinite(val):
+                txt = "—"
+            elif k == "significant_h1_count":
+                txt = str(int(round(val)))
+            else:
+                txt = f"{val:.4f}"
             item = QTableWidgetItem(txt)
             item.setTextAlignment(Qt.AlignCenter)
             self.table_metrics.setItem(0, col, item)
 
+    def _on_baseline_toggled(self, _checked: bool) -> None:
+        if self.current_signal_is_mitbih and getattr(self, "current_raw_mitbih_mv", None) is not None:
+            raw_mv = self.current_raw_mitbih_mv
+            sig_mv = (
+                remove_baseline_wander(raw_mv, fs=self.current_fs, cutoff_hz=0.5)
+                if self.chk_baseline.isChecked()
+                else (raw_mv - np.median(raw_mv))
+            )
+            self.current_signal_mv = sig_mv
+            self.current_signal = (sig_mv - np.mean(sig_mv)) / (np.std(sig_mv) + 1e-8)
+            self._update_signal_plot(self.current_signal, fs=self.current_fs)
+            self._trigger_reembedding()
+        elif self.current_image_array is not None and self.rois:
+            self._trigger_reanalysis()
+
     def _on_calibration_changed(self) -> None:
         px_per_mm = self.spin_px_per_mm.value()
         speed = 25.0 if self.combo_speed.currentIndex() == 0 else 50.0
-        self.calibration = CalibrationParams(px_per_mm=px_per_mm, paper_speed_mm_per_s=speed)
-        if self.current_signal is not None:
-            self._update_signal_plot(self.current_signal)
+        gain_values = [5.0, 10.0, 20.0]
+        gain = gain_values[self.combo_gain.currentIndex()] if hasattr(self, "combo_gain") else 10.0
+        self.calibration = CalibrationParams(
+            px_per_mm=px_per_mm,
+            paper_speed_mm_per_s=speed,
+            amplitude_mm_per_mv=gain,
+        )
+        if not self.current_signal_is_mitbih:
+            self.current_fs = self.calibration.fs
+            if self.current_image_array is not None and self.rois:
+                self._trigger_reanalysis()
+                return
+            if self.current_signal is not None:
+                self._update_signal_plot(self.current_signal)
 
     # -------------------------------------------------------------------------
     # Reference Standard (Norm) Handling
@@ -1251,10 +1510,14 @@ class MainWindow(QMainWindow):
             return
 
         self.reference_dgms = self.current_dgms
+        self.reference_cloud = self.current_cloud.copy() if self.current_cloud is not None else None
         src_name = os.path.basename(self.current_image_path or "Скан")
         self.reference_label = f"{src_name} (ROI #{self.active_roi_index + 1})"
         self.lbl_reference_status.setText(f"Эталон: {self.reference_label}")
         self.lbl_reference_status.setStyleSheet("color: #33cc33; font-weight: bold;")
+        if hasattr(self, "chk_overlay_ref"):
+            self.chk_overlay_ref.setEnabled(self.reference_cloud is not None)
+            self.chk_overlay_ref.setToolTip(f"Наложить эталон: {self.reference_label}")
         self.status_bar.showMessage(f"Зафиксирован эталон: {self.reference_label}")
 
         # Re-run embedding to calculate distances against new reference
@@ -1272,29 +1535,41 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage(f"Оптимальный τ по 1-му минимуму AMI: {optimal_tau}")
 
     def _update_parameter_curves(self) -> None:
-        if self.current_signal is None or len(self.current_signal) < 40:
+        if self.current_signal is None or len(self.current_signal) < 20:
+            self.lbl_ami_opt.setText("Оптимальный τ (1-й локальный минимум): недостаточно данных")
+            self.lbl_fnn_opt.setText("Оптимальная размерность вложения d: недостаточно данных")
             return
 
+        self.lbl_ami_opt.setText("Оптимальный τ (1-й локальный минимум AMI): расчёт...")
+        self.lbl_fnn_opt.setText("Оптимальная размерность вложения d: расчёт...")
+
         worker = ParameterEstimationWorker(self.current_signal, max_lag=40, max_dim=6)
-
-        def on_param_done(res: dict):
-            # AMI
-            ami_vals = res["ami_vals"]
-            opt_tau = res["optimal_tau"]
-            lags = np.arange(1, len(ami_vals) + 1)
-            self.ami_curve.setData(lags, ami_vals)
-            self.ami_marker.setValue(opt_tau)
-            self.lbl_ami_opt.setText(f"Оптимальный τ (1-й локальный минимум AMI): {opt_tau}")
-
-            # FNN
-            fnn_vals = res["fnn_vals"] * 100.0  # in percent
-            opt_d = res["optimal_d"]
-            dims = np.arange(1, len(fnn_vals) + 1)
-            self.fnn_curve.setData(dims, fnn_vals)
-            self.lbl_fnn_opt.setText(f"Оптимальная размерность вложения d (FNN < 1%): {opt_d}")
-
-        worker.signals.finished.connect(on_param_done)
+        worker.signals.finished.connect(self._on_param_estimation_finished)
+        worker.signals.error.connect(self._on_param_estimation_error)
         self.thread_pool.start(worker)
+
+    @Slot(object)
+    def _on_param_estimation_finished(self, res: dict) -> None:
+        # AMI
+        ami_vals = res["ami_vals"]
+        opt_tau = res["optimal_tau"]
+        lags = np.arange(1, len(ami_vals) + 1)
+        self.ami_curve.setData(lags, ami_vals)
+        self.ami_marker.setValue(opt_tau)
+        self.lbl_ami_opt.setText(f"Оптимальный τ (1-й локальный минимум AMI): {opt_tau}")
+
+        # FNN
+        fnn_vals = res["fnn_vals"] * 100.0  # in percent
+        opt_d = res["optimal_d"]
+        dims = np.arange(1, len(fnn_vals) + 1)
+        self.fnn_curve.setData(dims, fnn_vals)
+        self.lbl_fnn_opt.setText(f"Оптимальная размерность вложения d (FNN < 1%): {opt_d}")
+
+    @Slot(str)
+    def _on_param_estimation_error(self, err_msg: str) -> None:
+        self.lbl_ami_opt.setText("Оптимальный τ (1-й локальный минимум AMI): ошибка расчёта")
+        self.lbl_fnn_opt.setText("Оптимальная размерность вложения d: ошибка расчёта")
+        print("Parameter estimation error:\n", err_msg, file=sys.stderr)
 
     def _on_run_surrogate_test(self) -> None:
         if self.current_signal is None:
@@ -1309,6 +1584,7 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage(f"Генерация {n_surr} AAFT суррогатов и расчёт теста значимости...")
         self.btn_run_surr.setEnabled(False)
         self.progress_bar.setVisible(True)
+        self.lbl_surr_verdict.setText("Заключение: выполняется расчёт суррогатов...")
 
         worker = SurrogateWorker(
             signal=self.current_signal,
@@ -1317,54 +1593,102 @@ class MainWindow(QMainWindow):
             n_surrogates=n_surr,
             metric_name=metric_name,
         )
-
-        def on_surr_done(res: dict):
-            self.btn_run_surr.setEnabled(True)
-            self.progress_bar.setVisible(False)
-
-            real_val = res["real_value"]
-            surrs = np.array(res["surrogate_values"])
-            z_score = res["z_score"]
-            p_val = res["p_value"]
-
-            # Histogram plot
-            self.surr_plot.clear()
-            self.surr_real_line.setValue(real_val)
-            self.surr_plot.addItem(self.surr_real_line)
-
-            y, x = np.histogram(surrs, bins=10)
-            bargraph = pg.BarGraphItem(
-                x0=x[:-1], x1=x[1:], height=y, brush=pg.mkBrush("#3388ff", alpha=180), pen=pg.mkPen("#ffffff", width=1)
-            )
-            self.surr_plot.addItem(bargraph)
-
-            # Update text labels
-            self.lbl_surr_real.setText(f"Реальный сигнал ({metric_name}): {real_val:.4f}")
-            self.lbl_surr_mean.setText(f"Суррогаты (Mean ± Std): {surrs.mean():.4f} ± {surrs.std():.4f}")
-            self.lbl_surr_z.setText(f"Z-оценка: {z_score:.2f}")
-            self.lbl_surr_p.setText(f"p-value: {p_val:.4e}")
-
-            if p_val < 0.05:
-                self.lbl_surr_verdict.setText("Заключение: динамика нелинейна, доминирующий цикл статистически значим (p < 0.05)")
-                self.lbl_surr_verdict.setStyleSheet("font-size: 13px; font-weight: 600; color: #4ade80;")
-            else:
-                self.lbl_surr_verdict.setText("Заключение: гипотеза линейного шума не отвергается (p >= 0.05)")
-                self.lbl_surr_verdict.setStyleSheet("font-size: 13px; font-weight: 600; color: #fbbf24;")
-
-            self.status_bar.showMessage("Тест суррогатных данных завершён.")
-
-        def on_surr_error(err):
-            self.btn_run_surr.setEnabled(True)
-            self.progress_bar.setVisible(False)
-            QMessageBox.critical(self, "Ошибка теста суррогатов", err)
-
-        worker.signals.finished.connect(on_surr_done)
-        worker.signals.error.connect(on_surr_error)
+        worker.signals.finished.connect(self._on_surrogate_finished)
+        worker.signals.error.connect(self._on_surrogate_error)
         self.thread_pool.start(worker)
+
+    @Slot(object)
+    def _on_surrogate_finished(self, res: dict) -> None:
+        self.btn_run_surr.setEnabled(True)
+        self.progress_bar.setVisible(False)
+
+        metric_name = self.combo_surr_metric.currentText()
+        self.last_surrogate_result = res
+        self.last_surrogate_meta = {
+            "metric_name": metric_name,
+            "n_surrogates": int(self.spin_surr_n.value()),
+        }
+        real_val = res["real_value"]
+        surrs = np.array(res["surrogate_values"])
+        z_score = res["z_score"]
+        p_val = res["p_value"]
+
+        # Histogram plot
+        self.surr_plot.clear()
+        self.surr_real_line.setValue(real_val)
+        self.surr_plot.addItem(self.surr_real_line)
+
+        y, x = np.histogram(surrs, bins=10)
+        bargraph = pg.BarGraphItem(
+            x0=x[:-1], x1=x[1:], height=y, brush=pg.mkBrush("#3388ff", alpha=180), pen=pg.mkPen("#ffffff", width=1)
+        )
+        self.surr_plot.addItem(bargraph)
+
+        # Update text labels
+        self.lbl_surr_real.setText(f"Реальный сигнал ({metric_name}): {real_val:.4f}")
+        self.lbl_surr_mean.setText(f"Суррогаты (Mean ± Std): {surrs.mean():.4f} ± {surrs.std():.4f}")
+        self.lbl_surr_z.setText(f"Z-оценка: {z_score:.2f}")
+        self.lbl_surr_p.setText(f"p-value: {p_val:.4e}")
+
+        if p_val < 0.05:
+            self.lbl_surr_verdict.setText("Заключение: динамика нелинейна, доминирующий цикл статистически значим (p < 0.05)")
+            self.lbl_surr_verdict.setStyleSheet("font-size: 13px; font-weight: 600; color: #4ade80;")
+        else:
+            self.lbl_surr_verdict.setText("Заключение: гипотеза линейного шума не отвергается (p >= 0.05)")
+            self.lbl_surr_verdict.setStyleSheet("font-size: 13px; font-weight: 600; color: #fbbf24;")
+
+        self.status_bar.showMessage("Тест суррогатных данных завершён.")
+
+    @Slot(str)
+    def _on_surrogate_error(self, err: str) -> None:
+        self.btn_run_surr.setEnabled(True)
+        self.progress_bar.setVisible(False)
+        self.lbl_surr_verdict.setText("Заключение: ошибка расчёта")
+        QMessageBox.critical(self, "Ошибка теста суррогатов", err)
 
     # -------------------------------------------------------------------------
     # Tab 3: Batch Experiment & Export
     # -------------------------------------------------------------------------
+
+    def _build_batch_row(
+        self,
+        src: str,
+        roi_name: str,
+        method_label: str,
+        tau: int,
+        dim: int,
+        metrics_dict: Dict[str, Any],
+        hrv_dict: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        hrv = hrv_dict or {}
+        return {
+            "Источник": src,
+            "Участок (ROI)": roi_name,
+            "Метод": method_label,
+            "τ": int(tau),
+            "d": int(dim),
+            "R-пиков": int(hrv.get("R_peaks_count", 0)),
+            "ЧСС ср (уд/мин)": hrv.get("HR_mean", np.nan),
+            "ЧСС мин (уд/мин)": hrv.get("HR_min", np.nan),
+            "ЧСС макс (уд/мин)": hrv.get("HR_max", np.nan),
+            "Mean RR (мс)": hrv.get("Mean_RR", np.nan),
+            "SDNN (мс)": hrv.get("SDNN", np.nan),
+            "RMSSD (мс)": hrv.get("RMSSD", np.nan),
+            "pNN50 (%)": hrv.get("pNN50", np.nan),
+            "CV_RR (%)": hrv.get("CV_RR", np.nan),
+            "Ампл. R (мВ)": hrv.get("R_amp_mV", np.nan),
+            "Max H1": metrics_dict.get("max_h1_persistence", np.nan),
+            "Mean H1": metrics_dict.get("mean_h1_persistence", np.nan),
+            "Значимых H1": int(round(metrics_dict["significant_h1_count"]))
+            if np.isfinite(metrics_dict.get("significant_h1_count", np.nan))
+            else np.nan,
+            "Сумма H1": metrics_dict.get("total_h1_persistence", np.nan),
+            "Энтропия H0": metrics_dict.get("persistent_entropy_h0", np.nan),
+            "Энтропия H1": metrics_dict.get("persistent_entropy_h1", np.nan),
+            "H1 L2-норма": metrics_dict.get("h1_l2_norm", np.nan),
+            "Вассерштейн": metrics_dict.get("wasserstein_distance", np.nan),
+            "Боттлнек": metrics_dict.get("bottleneck_distance", np.nan),
+        }
 
     def _on_add_to_batch_table(self) -> None:
         if not self.current_metrics:
@@ -1377,20 +1701,15 @@ class MainWindow(QMainWindow):
         tau = self.spin_tau.value()
         dim = self.spin_dim.value()
 
-        row_dict = {
-            "Источник": src,
-            "Участок (ROI)": roi_name,
-            "Метод": method,
-            "τ": tau,
-            "d": dim,
-            "Max H1": self.current_metrics.get("max_h1_persistence", np.nan),
-            "Mean H1": self.current_metrics.get("mean_h1_persistence", np.nan),
-            "Энтропия H0": self.current_metrics.get("persistent_entropy_h0", np.nan),
-            "Энтропия H1": self.current_metrics.get("persistent_entropy_h1", np.nan),
-            "H1 L2-норма": self.current_metrics.get("h1_l2_norm", np.nan),
-            "Вассерштейн": self.current_metrics.get("wasserstein_distance", np.nan),
-            "Боттлнек": self.current_metrics.get("bottleneck_distance", np.nan),
-        }
+        row_dict = self._build_batch_row(
+            src=src,
+            roi_name=roi_name,
+            method_label=method,
+            tau=tau,
+            dim=dim,
+            metrics_dict=self.current_metrics,
+            hrv_dict=self.current_hrv,
+        )
 
         self.batch_dataset_rows.append(row_dict)
         self._insert_row_into_batch_table(row_dict)
@@ -1402,8 +1721,15 @@ class MainWindow(QMainWindow):
 
         for col_idx, key in enumerate(self.batch_headers):
             val = row_dict.get(key, "")
-            if isinstance(val, float):
-                txt = f"{val:.4f}" if np.isfinite(val) else "—"
+            if isinstance(val, (int, np.integer)):
+                txt = str(int(val))
+            elif isinstance(val, (float, np.floating)):
+                if not np.isfinite(val):
+                    txt = "—"
+                elif key in ("ЧСС ср (уд/мин)", "ЧСС мин (уд/мин)", "ЧСС макс (уд/мин)", "Mean RR (мс)", "SDNN (мс)", "RMSSD (мс)", "pNN50 (%)", "CV_RR (%)"):
+                    txt = f"{val:.2f}"
+                else:
+                    txt = f"{val:.4f}"
             else:
                 txt = str(val)
             item = QTableWidgetItem(txt)
@@ -1430,6 +1756,81 @@ class MainWindow(QMainWindow):
             self.btn_batch_run_files.setEnabled(True)
             self.status_bar.showMessage(f"Выбрано {count} файлов для пакетного анализа.")
 
+    @Slot(dict)
+    def _on_batch_row_ready(self, row: dict) -> None:
+        self.batch_dataset_rows.append(row)
+        self._insert_row_into_batch_table(row)
+
+    @Slot()
+    def _on_batch_files_finished(self) -> None:
+        self.progress_bar.setVisible(False)
+        self.status_bar.showMessage("Пакетный расчёт файлов завершён.")
+
+    @Slot()
+    def _on_batch_rois_finished(self) -> None:
+        self.progress_bar.setVisible(False)
+        self.status_bar.showMessage("Расчёт активных ROI завершён.")
+
+    def _process_crop_for_batch(
+        self,
+        img: np.ndarray,
+        src_name: str,
+        roi_name: str,
+        x0: int,
+        y0: int,
+        x1: int,
+        y1: int,
+        method: str,
+        thresh: float,
+        smooth: int,
+        remove_bl: bool,
+        cal: CalibrationParams,
+        tau: int,
+        dim: int,
+        ref_dgm: Optional[List[np.ndarray]],
+    ) -> Tuple[Dict[str, Any], List[np.ndarray]]:
+        """Digitize, embed, compute TDA + HRV metrics for one ROI crop in batch mode."""
+        if method == "viterbi":
+            sig_z, sig_mv = extract_signal_viterbi(
+                img, y_start=y0, y_end=y1, x_start=x0, x_end=x1,
+                continuity_weight=0.01, brightness_threshold=thresh,
+                smoothing_window=smooth, remove_baseline=remove_bl,
+                calibration=cal, return_calibrated=True,
+            )
+        else:
+            sig_z, sig_mv = extract_signal_columnwise(
+                img, y_start=y0, y_end=y1, x_start=x0, x_end=x1,
+                brightness_threshold=thresh, smoothing_window=smooth,
+                remove_baseline=remove_bl, calibration=cal,
+                return_calibrated=True,
+            )
+
+        cloud = takens_embedding(sig_z, delay=tau, dimension=dim)
+        res = compute_persistence(cloud, maxdim=1)
+        dgms = res["dgms"]
+        eff_ref = dgms if ref_dgm is None else ref_dgm
+
+        metrics_dict = {}
+        for m_name in get_all_metrics():
+            try:
+                metrics_dict[m_name] = compute_metric(
+                    m_name, dgms=dgms, reference_dgms=eff_ref, dim=1
+                )
+            except Exception:
+                metrics_dict[m_name] = np.nan
+
+        hrv_dict = compute_hrv_metrics(sig_z, fs=cal.fs, signal_mv=sig_mv)
+        row = self._build_batch_row(
+            src=src_name,
+            roi_name=roi_name,
+            method_label="Витерби" if method == "viterbi" else "Поколоночный",
+            tau=tau,
+            dim=dim,
+            metrics_dict=metrics_dict,
+            hrv_dict=hrv_dict,
+        )
+        return row, eff_ref
+
     def _on_batch_run_files(self) -> None:
         """Run batch processing across all user-selected image files."""
         if not self.batch_selected_files:
@@ -1442,80 +1843,51 @@ class MainWindow(QMainWindow):
         tau = self.spin_tau.value()
         dim = self.spin_dim.value()
         method = "viterbi" if self.combo_method.currentIndex() == 0 else "columnwise"
+        thresh = float(self.spin_thresh.value())
+        smooth = int(self.spin_smooth.value())
+        if smooth % 2 == 0:
+            smooth += 1
+        remove_bl = self.chk_baseline.isChecked()
+        cal = CalibrationParams(
+            px_per_mm=self.calibration.px_per_mm,
+            paper_speed_mm_per_s=self.calibration.paper_speed_mm_per_s,
+            amplitude_mm_per_mv=self.calibration.amplitude_mm_per_mv,
+        )
+        ref_dgm_initial = self.reference_dgms
+        process_fn = self._process_crop_for_batch
 
         class BatchFilesThread(QThread):
             progress = Signal(dict)
             done = Signal()
 
             def run(self):
-                ref_dgm = None
-                for i, filepath in enumerate(files):
+                ref_dgm = ref_dgm_initial
+                for filepath in files:
                     try:
                         img = load_ecg_image(filepath)
                         h, w = img.shape
-                        x0, x1 = int(w * 0.05), int(w * 0.95)
-                        y0, y1 = int(h * 0.20), int(h * 0.50)
-
-                        if method == "viterbi":
-                            from core.digitizer import extract_signal_viterbi
-                            sig = extract_signal_viterbi(
-                                img, y_start=y0, y_end=y1, x_start=x0, x_end=x1, continuity_weight=0.01
-                            )
-                        else:
-                            from core.digitizer import extract_signal_columnwise
-                            sig = extract_signal_columnwise(img, y_start=y0, y_end=y1, x_start=x0, x_end=x1)
-
-                        cloud = takens_embedding(sig, delay=tau, dimension=dim)
-                        res = compute_persistence(cloud, maxdim=1)
-                        dgms = res["dgms"]
-
-                        if i == 0 and ref_dgm is None:
-                            ref_dgm = dgms
-
-                        metrics_dict = {}
-                        for m_name in get_all_metrics():
-                            try:
-                                metrics_dict[m_name] = compute_metric(
-                                    m_name, dgms=dgms, reference_dgms=ref_dgm, dim=1
-                                )
-                            except Exception:
-                                metrics_dict[m_name] = np.nan
-
-                        row = {
-                            "Источник": os.path.basename(filepath),
-                            "Участок (ROI)": "Центральная полоса",
-                            "Метод": "Витерби" if method == "viterbi" else "Поколоночный",
-                            "τ": tau,
-                            "d": dim,
-                            "Max H1": metrics_dict.get("max_h1_persistence", np.nan),
-                            "Mean H1": metrics_dict.get("mean_h1_persistence", np.nan),
-                            "Энтропия H0": metrics_dict.get("persistent_entropy_h0", np.nan),
-                            "Энтропия H1": metrics_dict.get("persistent_entropy_h1", np.nan),
-                            "H1 L2-норма": metrics_dict.get("h1_l2_norm", np.nan),
-                            "Вассерштейн": metrics_dict.get("wasserstein_distance", np.nan),
-                            "Боттлнек": metrics_dict.get("bottleneck_distance", np.nan),
-                        }
+                        row, ref_dgm = process_fn(
+                            img=img,
+                            src_name=os.path.basename(filepath),
+                            roi_name="Центральная полоса",
+                            x0=int(w * 0.05), y0=int(h * 0.20),
+                            x1=int(w * 0.95), y1=int(h * 0.50),
+                            method=method, thresh=thresh, smooth=smooth,
+                            remove_bl=remove_bl, cal=cal, tau=tau, dim=dim,
+                            ref_dgm=ref_dgm,
+                        )
                         self.progress.emit(row)
                     except Exception as e:
                         print(f"Error processing {filepath}: {e}", file=sys.stderr)
                 self.done.emit()
 
-        thread = BatchFilesThread(self)
-
-        def on_prog(row):
-            self.batch_dataset_rows.append(row)
-            self._insert_row_into_batch_table(row)
-
-        def on_done():
-            self.progress_bar.setVisible(False)
-            self.status_bar.showMessage("Пакетный расчёт файлов завершён.")
-
-        thread.progress.connect(on_prog)
-        thread.done.connect(on_done)
-        thread.start()
+        self._batch_thread = BatchFilesThread(self)
+        self._batch_thread.progress.connect(self._on_batch_row_ready)
+        self._batch_thread.done.connect(self._on_batch_files_finished)
+        self._batch_thread.start()
 
     def _on_batch_calc_current_rois(self) -> None:
-        """Calculate TDA metrics for all active ROIs on current scan."""
+        """Calculate TDA and HRV metrics for all active ROIs on current scan."""
         if self.current_image_array is None or not self.rois:
             QMessageBox.information(
                 self,
@@ -1535,6 +1907,14 @@ class MainWindow(QMainWindow):
         smooth = int(self.spin_smooth.value())
         if smooth % 2 == 0:
             smooth += 1
+        remove_bl = self.chk_baseline.isChecked()
+        cal = CalibrationParams(
+            px_per_mm=self.calibration.px_per_mm,
+            paper_speed_mm_per_s=self.calibration.paper_speed_mm_per_s,
+            amplitude_mm_per_mv=self.calibration.amplitude_mm_per_mv,
+        )
+        ref_dgm_initial = self.reference_dgms
+        process_fn = self._process_crop_for_batch
 
         img = self.current_image_array
         h, w = img.shape
@@ -1555,70 +1935,49 @@ class MainWindow(QMainWindow):
             done = Signal()
 
             def run(self):
-                ref_dgm = None
+                ref_dgm = ref_dgm_initial
                 for num, x0, y0, x1, y1 in roi_data_list:
                     try:
-                        if method == "viterbi":
-                            from core.digitizer import extract_signal_viterbi
-                            sig = extract_signal_viterbi(
-                                img, y_start=y0, y_end=y1, x_start=x0, x_end=x1,
-                                brightness_threshold=thresh, smoothing_window=smooth, continuity_weight=0.01
-                            )
-                        else:
-                            from core.digitizer import extract_signal_columnwise
-                            sig = extract_signal_columnwise(
-                                img, y_start=y0, y_end=y1, x_start=x0, x_end=x1,
-                                brightness_threshold=thresh, smoothing_window=smooth
-                            )
-
-                        cloud = takens_embedding(sig, delay=tau, dimension=dim)
-                        res = compute_persistence(cloud, maxdim=1)
-                        dgms = res["dgms"]
-
-                        if ref_dgm is None:
-                            ref_dgm = dgms
-
-                        metrics_dict = {}
-                        for m_name in get_all_metrics():
-                            try:
-                                metrics_dict[m_name] = compute_metric(
-                                    m_name, dgms=dgms, reference_dgms=ref_dgm, dim=1
-                                )
-                            except Exception:
-                                metrics_dict[m_name] = np.nan
-
-                        row = {
-                            "Источник": source_name,
-                            "Участок (ROI)": f"ROI #{num} ({x0}:{x1}, {y0}:{y1})",
-                            "Метод": "Витерби" if method == "viterbi" else "Поколоночный",
-                            "τ": tau,
-                            "d": dim,
-                            "Max H1": metrics_dict.get("max_h1_persistence", np.nan),
-                            "Mean H1": metrics_dict.get("mean_h1_persistence", np.nan),
-                            "Энтропия H0": metrics_dict.get("persistent_entropy_h0", np.nan),
-                            "Энтропия H1": metrics_dict.get("persistent_entropy_h1", np.nan),
-                            "H1 L2-норма": metrics_dict.get("h1_l2_norm", np.nan),
-                            "Вассерштейн": metrics_dict.get("wasserstein_distance", np.nan),
-                            "Боттлнек": metrics_dict.get("bottleneck_distance", np.nan),
-                        }
+                        row, ref_dgm = process_fn(
+                            img=img,
+                            src_name=source_name,
+                            roi_name=f"ROI #{num} ({x0}:{x1}, {y0}:{y1})",
+                            x0=x0, y0=y0, x1=x1, y1=y1,
+                            method=method, thresh=thresh, smooth=smooth,
+                            remove_bl=remove_bl, cal=cal, tau=tau, dim=dim,
+                            ref_dgm=ref_dgm,
+                        )
                         self.progress.emit(row)
                     except Exception as e:
                         print(f"Error processing ROI #{num}: {e}", file=sys.stderr)
                 self.done.emit()
 
-        thread = BatchROIsThread(self)
+        self._batch_thread = BatchROIsThread(self)
+        self._batch_thread.progress.connect(self._on_batch_row_ready)
+        self._batch_thread.done.connect(self._on_batch_rois_finished)
+        self._batch_thread.start()
 
-        def on_prog(row):
-            self.batch_dataset_rows.append(row)
-            self._insert_row_into_batch_table(row)
-
-        def on_done():
-            self.progress_bar.setVisible(False)
-            self.status_bar.showMessage("Расчёт активных ROI завершён.")
-
-        thread.progress.connect(on_prog)
-        thread.done.connect(on_done)
-        thread.start()
+    def _collect_experiment_passport(self) -> Dict[str, Any]:
+        """Collect current experiment parameters and AAFT summary for Excel passport sheet."""
+        surr_res = self.last_surrogate_result
+        surr_meta = self.last_surrogate_meta
+        return {
+            "tau": int(self.spin_tau.value()),
+            "dimension": int(self.spin_dim.value()),
+            "px_per_mm": float(self.calibration.px_per_mm),
+            "paper_speed_mm_per_s": float(self.calibration.paper_speed_mm_per_s),
+            "amplitude_mm_per_mv": float(self.calibration.amplitude_mm_per_mv),
+            "method": "Витерби (DP)" if self.combo_method.currentIndex() == 0 else "Поколоночный",
+            "remove_baseline": "Включено (0.5 Гц)" if self.chk_baseline.isChecked() else "Отключено",
+            "brightness_threshold": float(self.spin_thresh.value()),
+            "smoothing_window": int(self.spin_smooth.value()),
+            "reference_label": self.reference_label,
+            "aaft_executed": surr_res is not None,
+            "aaft_metric": surr_meta.get("metric_name", "—"),
+            "aaft_n_surrogates": surr_meta.get("n_surrogates", "—"),
+            "aaft_z_score": surr_res.get("z_score") if surr_res else None,
+            "aaft_p_value": surr_res.get("p_value") if surr_res else None,
+        }
 
     def _on_export_csv(self) -> None:
         if not self.batch_dataset_rows:
@@ -1641,7 +2000,8 @@ class MainWindow(QMainWindow):
         filepath, _ = QFileDialog.getSaveFileName(self, "Сохранить Excel", "tda_ecg_metrics.xlsx", "Excel (*.xlsx)")
         if filepath:
             try:
-                export_table_xlsx(self.batch_dataset_rows, filepath)
+                passport = self._collect_experiment_passport()
+                export_table_xlsx(self.batch_dataset_rows, filepath, experiment_passport=passport)
                 QMessageBox.information(self, "Успех", f"Таблица успешно сохранена в:\n{filepath}")
             except Exception as exc:
                 QMessageBox.critical(self, "Ошибка экспорта", str(exc))
@@ -1671,6 +2031,10 @@ class MainWindow(QMainWindow):
                     delay=tau,
                     dimension=dim,
                     dpi=300,
+                    hrv_metrics=self.current_hrv,
+                    reference_cloud=self.reference_cloud,
+                    overlay_reference=self.chk_overlay_ref.isChecked(),
+                    fs=self.current_fs,
                 )
                 QMessageBox.information(
                     self, "Фигуры экспортированы",
@@ -1682,5 +2046,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         """Ensure all background workers are stopped on close."""
         self.rotation_timer.stop()
+        if self._batch_thread is not None and self._batch_thread.isRunning():
+            self._batch_thread.wait(1000)
         self.thread_pool.waitForDone(500)
         super().closeEvent(event)

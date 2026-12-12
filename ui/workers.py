@@ -10,8 +10,13 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 from PySide6.QtCore import QObject, QRunnable, QThread, Signal, Slot
 
-from core.digitizer import extract_signal_columnwise, extract_signal_viterbi
+from core.digitizer import (
+    CalibrationParams,
+    extract_signal_columnwise,
+    extract_signal_viterbi,
+)
 from core.embedding import compute_ami, compute_fnn, takens_embedding
+from core.hrv_metrics import compute_hrv_metrics
 from core.tda_engine import (
     aaft_surrogate_test,
     compute_metric,
@@ -42,6 +47,8 @@ class DigitizationWorker(QRunnable):
         brightness_threshold: float = 50.0,
         smoothing_window: int = 11,
         continuity_weight: float = 0.01,
+        remove_baseline: bool = True,
+        calibration: Optional[CalibrationParams] = None,
     ) -> None:
         super().__init__()
         self.signals = WorkerSignals()
@@ -54,13 +61,16 @@ class DigitizationWorker(QRunnable):
         self.brightness_threshold = brightness_threshold
         self.smoothing_window = smoothing_window
         self.continuity_weight = continuity_weight
+        self.remove_baseline = remove_baseline
+        self.calibration = calibration
 
     @Slot()
     def run(self) -> None:
         try:
             self.signals.started.emit()
+            cal = self.calibration if self.calibration is not None else CalibrationParams()
             if self.method == "columnwise":
-                sig = extract_signal_columnwise(
+                sig_z, sig_mv = extract_signal_columnwise(
                     self.image_or_path,
                     y_start=self.y_start,
                     y_end=self.y_end,
@@ -68,9 +78,12 @@ class DigitizationWorker(QRunnable):
                     x_end=self.x_end,
                     brightness_threshold=self.brightness_threshold,
                     smoothing_window=self.smoothing_window,
+                    remove_baseline=self.remove_baseline,
+                    calibration=cal,
+                    return_calibrated=True,
                 )
             else:
-                sig = extract_signal_viterbi(
+                sig_z, sig_mv = extract_signal_viterbi(
                     self.image_or_path,
                     y_start=self.y_start,
                     y_end=self.y_end,
@@ -79,8 +92,15 @@ class DigitizationWorker(QRunnable):
                     continuity_weight=self.continuity_weight,
                     brightness_threshold=self.brightness_threshold,
                     smoothing_window=self.smoothing_window,
+                    remove_baseline=self.remove_baseline,
+                    calibration=cal,
+                    return_calibrated=True,
                 )
-            self.signals.finished.emit(sig)
+            self.signals.finished.emit({
+                "signal": sig_z,
+                "signal_mv": sig_mv,
+                "fs": cal.fs,
+            })
         except Exception as exc:
             self.signals.error.emit(traceback.format_exc())
 
@@ -94,6 +114,8 @@ class AnalysisWorker(QRunnable):
         delay: int = 6,
         dimension: int = 3,
         reference_dgms: Optional[List[np.ndarray]] = None,
+        signal_mv: Optional[np.ndarray] = None,
+        fs: float = 250.0,
     ) -> None:
         super().__init__()
         self.signals = WorkerSignals()
@@ -101,6 +123,8 @@ class AnalysisWorker(QRunnable):
         self.delay = delay
         self.dimension = dimension
         self.reference_dgms = reference_dgms
+        self.signal_mv = signal_mv
+        self.fs = fs
 
     @Slot()
     def run(self) -> None:
@@ -108,12 +132,12 @@ class AnalysisWorker(QRunnable):
             self.signals.started.emit()
             # 1. Takens embedding
             cloud = takens_embedding(self.signal, delay=self.delay, dimension=self.dimension)
-            
+
             # 2. Ripser persistence
             res = compute_persistence(cloud, maxdim=1)
             dgms = res["dgms"]
-            
-            # 3. Compute all registered metrics
+
+            # 3. Compute all registered TDA metrics
             metrics_dict = {}
             for name, meta in get_all_metrics().items():
                 try:
@@ -124,10 +148,18 @@ class AnalysisWorker(QRunnable):
                 except Exception:
                     metrics_dict[name] = float("nan")
 
+            # 4. Compute classical HRV metrics & R-peaks
+            hrv_dict = compute_hrv_metrics(
+                self.signal,
+                fs=self.fs,
+                signal_mv=self.signal_mv,
+            )
+
             result = {
                 "cloud": cloud,
                 "dgms": dgms,
                 "metrics": metrics_dict,
+                "hrv": hrv_dict,
                 "delay": self.delay,
                 "dimension": self.dimension,
             }
@@ -150,11 +182,21 @@ class ParameterEstimationWorker(QRunnable):
     def run(self) -> None:
         try:
             self.signals.started.emit()
+            n = len(self.signal)
+            eff_max_lag = min(self.max_lag, max(5, n // 4))
             # AMI
-            ami_vals, optimal_tau = compute_ami(self.signal, max_lag=self.max_lag)
-            # FNN with optimal tau
-            fnn_vals, optimal_d = compute_fnn(self.signal, delay=optimal_tau, max_dim=self.max_dim)
-            
+            ami_vals, optimal_tau = compute_ami(self.signal, max_lag=eff_max_lag)
+            # Ensure FNN has enough samples for at least dim=2 and up to max_dim
+            eff_max_dim = min(self.max_dim, max(1, (n - 2) // max(optimal_tau, 1)))
+            if eff_max_dim < 2:
+                # Fallback tau if optimal_tau is too large for the ROI length
+                fnn_tau = max(1, (n - 2) // 3)
+                eff_max_dim = min(self.max_dim, max(1, (n - 2) // fnn_tau))
+            else:
+                fnn_tau = optimal_tau
+
+            fnn_vals, optimal_d = compute_fnn(self.signal, delay=fnn_tau, max_dim=eff_max_dim)
+
             result = {
                 "ami_vals": ami_vals,
                 "optimal_tau": optimal_tau,

@@ -16,7 +16,7 @@ from numpy.typing import NDArray
 from PIL import Image
 from scipy.interpolate import interp1d
 from scipy.ndimage import grey_opening
-from scipy.signal import medfilt, savgol_filter
+from scipy.signal import butter, detrend, filtfilt, medfilt, savgol_filter
 from scipy.stats import pearsonr
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -42,6 +42,11 @@ class CalibrationParams:
     def __post_init__(self) -> None:
         self._px_per_s = self.px_per_mm * self.paper_speed_mm_per_s
         self._px_per_mv = self.px_per_mm * self.amplitude_mm_per_mv
+
+    @property
+    def fs(self) -> float:
+        """Effective sampling rate (samples per second) derived from calibration."""
+        return float(self._px_per_s)
 
     def px_to_ms(self, px: float) -> float:
         """Convert a horizontal distance in pixels to milliseconds."""
@@ -100,6 +105,51 @@ def _resolve_coords(
     return int(value)
 
 
+def remove_baseline_wander(
+    signal: NDArray,
+    fs: float = 250.0,
+    cutoff_hz: float = 0.5,
+) -> NDArray:
+    """Remove low-frequency baseline wander and paper tilt from a 1-D ECG signal."""
+    sig = np.asarray(signal, dtype=np.float64).ravel()
+    if len(sig) < 15:
+        return sig - np.median(sig) if len(sig) > 0 else sig
+
+    nyq = 0.5 * float(fs)
+    if fs > 0.0 and 0.0 < cutoff_hz < nyq and len(sig) >= 24:
+        b, a = butter(2, cutoff_hz / nyq, btype="high")
+        out = filtfilt(b, a, sig)
+    else:
+        out = detrend(sig, type="linear")
+
+    return out - np.median(out)
+
+
+def _finalize_extracted_signal(
+    sig: NDArray,
+    smoothing_window: int,
+    remove_baseline: bool = True,
+    calibration: Optional[CalibrationParams] = None,
+    return_calibrated: bool = False,
+) -> Union[NDArray, Tuple[NDArray, NDArray]]:
+    """Smooth, convert to millivolts, optionally remove baseline wander, and z-score."""
+    sig = medfilt(sig, kernel_size=5)
+    win = smoothing_window if smoothing_window <= len(sig) else (len(sig) // 2) * 2 + 1
+    if win >= 5:
+        sig = savgol_filter(sig, window_length=win, polyorder=3)
+
+    cal = calibration if calibration is not None else CalibrationParams()
+    sig_mv = sig / cal._px_per_mv
+    if remove_baseline:
+        sig_mv = remove_baseline_wander(sig_mv, fs=cal.fs, cutoff_hz=0.5)
+    sig_mv = sig_mv - np.median(sig_mv)
+    sig_z = (sig_mv - np.mean(sig_mv)) / (np.std(sig_mv) + 1e-8)
+
+    if return_calibrated:
+        return sig_z, sig_mv
+    return sig_z
+
+
 # ---------------------------------------------------------------------------
 # 1.  Column-wise extraction  (original algorithm, full resolution)
 # ---------------------------------------------------------------------------
@@ -112,7 +162,10 @@ def extract_signal_columnwise(
     x_end: float = 0.95,
     brightness_threshold: float = 75.0,
     smoothing_window: int = 11,
-) -> NDArray:
+    remove_baseline: bool = True,
+    calibration: Optional[CalibrationParams] = None,
+    return_calibrated: bool = False,
+) -> Union[NDArray, Tuple[NDArray, NDArray]]:
     """Column-based ECG trace extraction (no downsampling).
 
     Parameters
@@ -158,18 +211,13 @@ def extract_signal_columnwise(
             signal.append(signal[-1] if signal else 0.0)
 
     sig = np.array(signal, dtype=float)
-
-    # median filter (kernel must be odd)
-    sig = medfilt(sig, kernel_size=5)
-
-    # Savitzky-Golay (guard against too-short signals)
-    win = smoothing_window if smoothing_window <= len(sig) else (len(sig) // 2) * 2 + 1
-    if win >= 5:
-        sig = savgol_filter(sig, window_length=win, polyorder=3)
-
-    # z-score
-    sig = (sig - np.mean(sig)) / (np.std(sig) + 1e-8)
-    return sig
+    return _finalize_extracted_signal(
+        sig,
+        smoothing_window=smoothing_window,
+        remove_baseline=remove_baseline,
+        calibration=calibration,
+        return_calibrated=return_calibrated,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -225,7 +273,10 @@ def extract_signal_viterbi(
     continuity_weight: float = 0.01,
     brightness_threshold: float = 50.0,
     smoothing_window: int = 11,
-) -> NDArray:
+    remove_baseline: bool = True,
+    calibration: Optional[CalibrationParams] = None,
+    return_calibrated: bool = False,
+) -> Union[NDArray, Tuple[NDArray, NDArray]]:
     """Dynamic-programming (Viterbi-style) ECG trace extraction.
 
     1. Suppress the coordinate grid (colour filtering + morphological opening).
@@ -315,15 +366,13 @@ def extract_signal_viterbi(
     # invert so that "up on paper" = positive amplitude
     sig = -path.astype(float)
 
-    # --- smooth ---
-    sig = medfilt(sig, kernel_size=5)
-    win = smoothing_window if smoothing_window <= len(sig) else (len(sig) // 2) * 2 + 1
-    if win >= 5:
-        sig = savgol_filter(sig, window_length=win, polyorder=3)
-
-    # z-score
-    sig = (sig - np.mean(sig)) / (np.std(sig) + 1e-8)
-    return sig
+    return _finalize_extracted_signal(
+        sig,
+        smoothing_window=smoothing_window,
+        remove_baseline=remove_baseline,
+        calibration=calibration,
+        return_calibrated=return_calibrated,
+    )
 
 
 # ---------------------------------------------------------------------------
