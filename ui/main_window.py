@@ -8,7 +8,9 @@ from __future__ import annotations
 import os
 import re
 import sys
+import tempfile
 import traceback
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -89,6 +91,24 @@ from ui.workers import (
 
 # Enable antialiasing in pyqtgraph
 pg.setConfigOptions(antialias=True, imageAxisOrder="row-major")
+
+LOG_FILE_PATH = os.path.join(tempfile.gettempdir(), "topocardio_lab.log")
+
+
+def _log_error_to_file(err_msg: str) -> str:
+    """Append timestamped error traceback to temp log file for pythonw diagnostics."""
+    try:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(LOG_FILE_PATH, "a", encoding="utf-8") as fh:
+            fh.write(f"\n[{ts}]\n{err_msg}\n")
+    except OSError:
+        pass
+    if sys.stderr is not None:
+        try:
+            print("Worker error:\n", err_msg, file=sys.stderr)
+        except Exception:
+            pass
+    return LOG_FILE_PATH
 
 
 def load_app_icon() -> Optional[QIcon]:
@@ -193,6 +213,9 @@ class MainWindow(QMainWindow):
         self._roi_debounce_timer.setInterval(150)
         self._roi_debounce_timer.timeout.connect(self._trigger_reanalysis)
         self._analysis_request_id: int = 0
+        self._surrogate_request_id: int = 0
+        self._active_workers: set = set()
+        self._worker_registry: Dict[Tuple[str, int], Any] = {}
         self._gl_ref_visible: bool = False
         self._gl_ref_dirty: bool = False
 
@@ -987,8 +1010,8 @@ class MainWindow(QMainWindow):
             y0 = int(h * cfg.get("y_start_ratio", 0.15))
             y1 = int(h * cfg.get("y_end_ratio", 0.85))
 
-            self._create_roi(pos=(x0, y0), size=(x1 - x0, y1 - y0), name=cfg.get("label", "Демо"))
             self.status_bar.showMessage(f"Загружен пресет: {cfg.get('label')}")
+            self._create_roi(pos=(x0, y0), size=(x1 - x0, y1 - y0), name=cfg.get("label", "Демо"))
             return
 
         # 2. File-based Scans / User Presets
@@ -1018,17 +1041,19 @@ class MainWindow(QMainWindow):
             y0 = int(h * cfg.get("y_start_ratio", 0.20))
             y1 = int(h * cfg.get("y_end_ratio", 0.50))
 
-            if "threshold" in cfg:
-                self.spin_thresh.setValue(cfg["threshold"])
-            if "smoothing" in cfg:
-                self.spin_smooth.setValue(cfg["smoothing"])
-            if "tau" in cfg:
-                self.spin_tau.setValue(cfg["tau"])
-            if "dim" in cfg:
-                self.spin_dim.setValue(cfg["dim"])
+            for w_spin, key in (
+                (self.spin_thresh, "threshold"),
+                (self.spin_smooth, "smoothing"),
+                (self.spin_tau, "tau"),
+                (self.spin_dim, "dim"),
+            ):
+                if key in cfg:
+                    w_spin.blockSignals(True)
+                    w_spin.setValue(cfg[key])
+                    w_spin.blockSignals(False)
 
-            self._create_roi(pos=(x0, y0), size=(x1 - x0, y1 - y0), name=cfg.get("label", "Участок"))
             self.status_bar.showMessage(f"Загружен скан: {os.path.basename(filepath)} ({cfg.get('label')})")
+            self._create_roi(pos=(x0, y0), size=(x1 - x0, y1 - y0), name=cfg.get("label", "Участок"))
         except Exception as exc:
             self.status_bar.showMessage(f"Ошибка загрузки {filepath}: {exc}")
 
@@ -1046,9 +1071,9 @@ class MainWindow(QMainWindow):
 
                 self._clear_rois()
                 h, w = img.shape
+                self.status_bar.showMessage(f"Загружен файл: {os.path.basename(filepath)}")
                 # Default ROI in the middle
                 self._create_roi(pos=(int(w * 0.1), int(h * 0.2)), size=(int(w * 0.8), int(h * 0.3)), name="Участок 1")
-                self.status_bar.showMessage(f"Загружен файл: {os.path.basename(filepath)}")
             except Exception as exc:
                 QMessageBox.critical(self, "Ошибка", f"Не удалось открыть файл:\n{exc}")
 
@@ -1175,8 +1200,8 @@ class MainWindow(QMainWindow):
 
             self._clear_rois()
             h, w = gray.shape
-            self._create_roi(pos=(int(w * 0.05), int(h * 0.1)), size=(int(w * 0.9), int(h * 0.8)), name=combo_type.currentText())
             self.status_bar.showMessage(f"Сгенерирован синтетический скан: {combo_type.currentText()}")
+            self._create_roi(pos=(int(w * 0.05), int(h * 0.1)), size=(int(w * 0.9), int(h * 0.8)), name=combo_type.currentText())
 
         btn_gen.clicked.connect(do_gen)
         dialog.exec()
@@ -1240,9 +1265,28 @@ class MainWindow(QMainWindow):
     # Processing Pipeline (Digitization -> Embedding -> TDA)
     # -------------------------------------------------------------------------
 
-    # -------------------------------------------------------------------------
-    # Processing Pipeline (Digitization -> Embedding -> TDA)
-    # -------------------------------------------------------------------------
+    def _register_worker(self, kind: str, request_id: int, worker: Any) -> None:
+        """Keep a strong Python reference until the queued completion/error slot runs."""
+        self._active_workers.add(worker)
+        self._worker_registry[(kind, request_id)] = worker
+
+    def _release_worker(self, kind: str, request_id: int) -> None:
+        worker = self._worker_registry.pop((kind, request_id), None)
+        if worker is not None:
+            self._active_workers.discard(worker)
+
+    def _report_analysis_error(
+        self,
+        err_msg: str,
+        context: str = "Ошибка анализа",
+        already_logged: bool = False,
+    ) -> None:
+        if not already_logged:
+            _log_error_to_file(err_msg)
+        self.progress_bar.setVisible(False)
+        lines = [ln.strip() for ln in err_msg.splitlines() if ln.strip()]
+        summary = lines[-1] if lines else "неизвестная ошибка"
+        self.status_bar.showMessage(f"{context}: {summary} (лог: topocardio_lab.log)")
 
     def _trigger_reanalysis(self) -> None:
         """Digitize the active ROI and proceed to embedding."""
@@ -1271,6 +1315,9 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage("Оцифровка участка...")
         self.progress_bar.setVisible(True)
 
+        self._analysis_request_id += 1
+        req_id = self._analysis_request_id
+
         worker = DigitizationWorker(
             image_or_path=self.current_image_array,
             y_start=y0,
@@ -1283,37 +1330,49 @@ class MainWindow(QMainWindow):
             continuity_weight=0.01,
             remove_baseline=self.chk_baseline.isChecked(),
             calibration=self.calibration,
+            request_id=req_id,
         )
 
-        self._analysis_request_id += 1
-        req_id = self._analysis_request_id
-
+        self._register_worker("digitize", req_id, worker)
         worker.signals.finished.connect(
-            lambda payload, rid=req_id: self._on_digitization_finished(payload, request_id=rid)
+            self._on_digitization_finished, Qt.ConnectionType.QueuedConnection
         )
         worker.signals.error.connect(
-            lambda err, rid=req_id: self._on_worker_error(err, request_id=rid)
+            self._on_digitization_error, Qt.ConnectionType.QueuedConnection
         )
         self.thread_pool.start(worker)
 
-    def _on_digitization_finished(self, payload: Any, request_id: Optional[int] = None) -> None:
-        if request_id is not None and request_id != self._analysis_request_id:
+    @Slot(int, object)
+    def _on_digitization_finished(self, request_id: int, payload: Any) -> None:
+        self._release_worker("digitize", request_id)
+        if request_id != self._analysis_request_id:
             return
-        self.progress_bar.setVisible(False)
-        if isinstance(payload, dict):
-            signal = payload["signal"]
-            self.current_signal_mv = payload.get("signal_mv")
-            self.current_fs = float(payload.get("fs", self.calibration.fs))
-        else:
-            signal = payload
-            self.current_signal_mv = None
-            self.current_fs = self.calibration.fs
+        try:
+            self.progress_bar.setVisible(False)
+            if isinstance(payload, dict):
+                signal = payload["signal"]
+                self.current_signal_mv = payload.get("signal_mv")
+                self.current_fs = float(payload.get("fs", self.calibration.fs))
+            else:
+                signal = payload
+                self.current_signal_mv = None
+                self.current_fs = self.calibration.fs
 
-        self.current_signal_is_mitbih = False
-        self.current_raw_mitbih_mv = None
-        self.current_signal = signal
-        self._update_signal_plot(signal)
-        self._trigger_reembedding(request_id=request_id)
+            self.current_signal_is_mitbih = False
+            self.current_raw_mitbih_mv = None
+            self.current_signal = signal
+            self._update_signal_plot(signal)
+            if len(signal) < 20:
+                self.status_bar.showMessage("Участок ROI слишком короткий для анализа TDA.")
+                return
+            self._trigger_reembedding(request_id=request_id)
+        except Exception:
+            self._report_analysis_error(traceback.format_exc(), "Ошибка отображения сигнала")
+
+    @Slot(int, str)
+    def _on_digitization_error(self, request_id: int, err_msg: str) -> None:
+        self._release_worker("digitize", request_id)
+        self._on_worker_error(request_id, err_msg)
 
     def _update_signal_plot(self, signal: np.ndarray, fs: Optional[float] = None) -> None:
         if fs is None:
@@ -1330,6 +1389,7 @@ class MainWindow(QMainWindow):
     def _trigger_reembedding(self, request_id: Optional[int] = None) -> None:
         """Run Takens embedding and Ripser persistence on current signal."""
         if self.current_signal is None or len(self.current_signal) < 20:
+            self.progress_bar.setVisible(False)
             return
 
         if request_id is None:
@@ -1351,48 +1411,60 @@ class MainWindow(QMainWindow):
             reference_dgms=self.reference_dgms,
             signal_mv=self.current_signal_mv,
             fs=self.current_fs,
+            request_id=req_id,
         )
+        self._register_worker("analyze", req_id, worker)
         worker.signals.finished.connect(
-            lambda res, rid=req_id: self._on_analysis_finished(res, request_id=rid)
+            self._on_analysis_finished, Qt.ConnectionType.QueuedConnection
         )
         worker.signals.error.connect(
-            lambda err, rid=req_id: self._on_worker_error(err, request_id=rid)
+            self._on_analysis_error, Qt.ConnectionType.QueuedConnection
         )
         self.thread_pool.start(worker)
 
-    def _on_analysis_finished(self, result: dict, request_id: Optional[int] = None) -> None:
-        if request_id is not None and request_id != self._analysis_request_id:
+    @Slot(int, object)
+    def _on_analysis_finished(self, request_id: int, result: dict) -> None:
+        self._release_worker("analyze", request_id)
+        if request_id != self._analysis_request_id:
             return
-        self.progress_bar.setVisible(False)
-        self.current_cloud = result["cloud"]
-        self.current_dgms = result["dgms"]
-        self.current_metrics = result["metrics"]
-        self.current_hrv = result.get("hrv", {})
+        try:
+            self.progress_bar.setVisible(False)
+            self.current_cloud = result["cloud"]
+            self.current_dgms = result["dgms"]
+            self.current_metrics = result["metrics"]
+            self.current_hrv = result.get("hrv", {})
 
-        # Update R-peaks overlay and HRV summary
-        self._update_r_peaks_overlay()
-        self._update_hrv_summary(self.current_hrv)
+            # Update R-peaks overlay and HRV summary
+            self._update_r_peaks_overlay()
+            self._update_hrv_summary(self.current_hrv)
 
-        # Update 3D Attractor
-        self._update_3d_attractor(self.current_cloud)
+            # Update 3D Attractor
+            self._update_3d_attractor(self.current_cloud)
 
-        # Update Persistence Diagram
-        self._update_persistence_diagram(self.current_dgms)
+            # Update Persistence Diagram
+            self._update_persistence_diagram(self.current_dgms)
 
-        # Update Live Metrics Table
-        self._update_metrics_table(self.current_metrics)
+            # Update Live Metrics Table
+            self._update_metrics_table(self.current_metrics)
 
-        # Update Tab 2 parameter estimation curves
-        self._update_parameter_curves(request_id=request_id)
+            # Update Tab 2 parameter estimation curves
+            self._update_parameter_curves(request_id=request_id)
 
-        self.status_bar.showMessage("Анализ завершён успешно.")
+            self.status_bar.showMessage("Анализ завершён успешно.")
+        except Exception:
+            self._report_analysis_error(traceback.format_exc(), "Ошибка обновления графиков")
 
-    def _on_worker_error(self, err_msg: str, request_id: Optional[int] = None) -> None:
-        if request_id is not None and request_id != self._analysis_request_id:
+    @Slot(int, str)
+    def _on_analysis_error(self, request_id: int, err_msg: str) -> None:
+        self._release_worker("analyze", request_id)
+        self._on_worker_error(request_id, err_msg)
+
+    @Slot(int, str)
+    def _on_worker_error(self, request_id: int, err_msg: str) -> None:
+        _log_error_to_file(err_msg)
+        if request_id != self._analysis_request_id:
             return
-        self.progress_bar.setVisible(False)
-        self.status_bar.showMessage("Ошибка вычислений")
-        print("Worker error:\n", err_msg, file=sys.stderr)
+        self._report_analysis_error(err_msg, "Ошибка вычислений", already_logged=True)
 
     # -------------------------------------------------------------------------
     # Visualization Updates
@@ -1448,9 +1520,9 @@ class MainWindow(QMainWindow):
             self._update_3d_attractor(self.current_cloud)
 
     def _to_3d_points(self, cloud: np.ndarray, max_points: int = 700) -> np.ndarray:
-        n_pts = len(cloud)
-        if n_pts == 0:
+        if cloud is None or cloud.ndim != 2 or len(cloud) == 0 or cloud.shape[1] < 2:
             return np.empty((0, 3), dtype=np.float32)
+        n_pts = len(cloud)
         if n_pts > max_points:
             idx = np.linspace(0, n_pts - 1, max_points, dtype=int)
             cloud = cloud[idx]
@@ -1656,41 +1728,49 @@ class MainWindow(QMainWindow):
         self.lbl_ami_opt.setText("Оптимальный τ (1-й локальный минимум AMI): расчёт...")
         self.lbl_fnn_opt.setText("Оптимальная размерность вложения d: расчёт...")
 
-        worker = ParameterEstimationWorker(self.current_signal, max_lag=40, max_dim=6)
+        worker = ParameterEstimationWorker(
+            self.current_signal, max_lag=40, max_dim=6, request_id=req_id
+        )
+        self._register_worker("params", req_id, worker)
         worker.signals.finished.connect(
-            lambda res, rid=req_id: self._on_param_estimation_finished(res, request_id=rid)
+            self._on_param_estimation_finished, Qt.ConnectionType.QueuedConnection
         )
         worker.signals.error.connect(
-            lambda err, rid=req_id: self._on_param_estimation_error(err, request_id=rid)
+            self._on_param_estimation_error, Qt.ConnectionType.QueuedConnection
         )
         self.thread_pool.start(worker)
 
-    @Slot(object)
-    def _on_param_estimation_finished(self, res: dict, request_id: Optional[int] = None) -> None:
-        if request_id is not None and request_id != self._analysis_request_id:
+    @Slot(int, object)
+    def _on_param_estimation_finished(self, request_id: int, res: dict) -> None:
+        self._release_worker("params", request_id)
+        if request_id != self._analysis_request_id:
             return
-        # AMI
-        ami_vals = res["ami_vals"]
-        opt_tau = res["optimal_tau"]
-        lags = np.arange(1, len(ami_vals) + 1)
-        self.ami_curve.setData(lags, ami_vals)
-        self.ami_marker.setValue(opt_tau)
-        self.lbl_ami_opt.setText(f"Оптимальный τ (1-й локальный минимум AMI): {opt_tau}")
+        try:
+            # AMI
+            ami_vals = res["ami_vals"]
+            opt_tau = res["optimal_tau"]
+            lags = np.arange(1, len(ami_vals) + 1)
+            self.ami_curve.setData(lags, ami_vals)
+            self.ami_marker.setValue(opt_tau)
+            self.lbl_ami_opt.setText(f"Оптимальный τ (1-й локальный минимум AMI): {opt_tau}")
 
-        # FNN
-        fnn_vals = res["fnn_vals"] * 100.0  # in percent
-        opt_d = res["optimal_d"]
-        dims = np.arange(1, len(fnn_vals) + 1)
-        self.fnn_curve.setData(dims, fnn_vals)
-        self.lbl_fnn_opt.setText(f"Оптимальная размерность вложения d (FNN < 1%): {opt_d}")
+            # FNN
+            fnn_vals = res["fnn_vals"] * 100.0  # in percent
+            opt_d = res["optimal_d"]
+            dims = np.arange(1, len(fnn_vals) + 1)
+            self.fnn_curve.setData(dims, fnn_vals)
+            self.lbl_fnn_opt.setText(f"Оптимальная размерность вложения d (FNN < 1%): {opt_d}")
+        except Exception:
+            _log_error_to_file(traceback.format_exc())
 
-    @Slot(str)
-    def _on_param_estimation_error(self, err_msg: str, request_id: Optional[int] = None) -> None:
-        if request_id is not None and request_id != self._analysis_request_id:
+    @Slot(int, str)
+    def _on_param_estimation_error(self, request_id: int, err_msg: str) -> None:
+        self._release_worker("params", request_id)
+        _log_error_to_file(err_msg)
+        if request_id != self._analysis_request_id:
             return
         self.lbl_ami_opt.setText("Оптимальный τ (1-й локальный минимум AMI): ошибка расчёта")
         self.lbl_fnn_opt.setText("Оптимальная размерность вложения d: ошибка расчёта")
-        print("Parameter estimation error:\n", err_msg, file=sys.stderr)
 
     def _on_run_surrogate_test(self) -> None:
         if self.current_signal is None:
@@ -1707,19 +1787,31 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(True)
         self.lbl_surr_verdict.setText("Заключение: выполняется расчёт суррогатов...")
 
+        self._surrogate_request_id += 1
+        req_id = self._surrogate_request_id
+
         worker = SurrogateWorker(
             signal=self.current_signal,
             delay=tau,
             dimension=dim,
             n_surrogates=n_surr,
             metric_name=metric_name,
+            request_id=req_id,
         )
-        worker.signals.finished.connect(self._on_surrogate_finished)
-        worker.signals.error.connect(self._on_surrogate_error)
+        self._register_worker("surrogate", req_id, worker)
+        worker.signals.finished.connect(
+            self._on_surrogate_finished, Qt.ConnectionType.QueuedConnection
+        )
+        worker.signals.error.connect(
+            self._on_surrogate_error, Qt.ConnectionType.QueuedConnection
+        )
         self.thread_pool.start(worker)
 
-    @Slot(object)
-    def _on_surrogate_finished(self, res: dict) -> None:
+    @Slot(int, object)
+    def _on_surrogate_finished(self, request_id: int, res: dict) -> None:
+        self._release_worker("surrogate", request_id)
+        if request_id != self._surrogate_request_id:
+            return
         self.btn_run_surr.setEnabled(True)
         self.progress_bar.setVisible(False)
 
@@ -1760,11 +1852,16 @@ class MainWindow(QMainWindow):
 
         self.status_bar.showMessage("Тест суррогатных данных завершён.")
 
-    @Slot(str)
-    def _on_surrogate_error(self, err: str) -> None:
+    @Slot(int, str)
+    def _on_surrogate_error(self, request_id: int, err: str) -> None:
+        self._release_worker("surrogate", request_id)
+        _log_error_to_file(err)
+        if request_id != self._surrogate_request_id:
+            return
         self.btn_run_surr.setEnabled(True)
         self.progress_bar.setVisible(False)
         self.lbl_surr_verdict.setText("Заключение: ошибка расчёта")
+        self.status_bar.showMessage("Ошибка теста суррогатов (лог: topocardio_lab.log)")
         QMessageBox.critical(self, "Ошибка теста суррогатов", err)
 
     # -------------------------------------------------------------------------
@@ -2170,5 +2267,7 @@ class MainWindow(QMainWindow):
         self.rotation_timer.stop()
         if self._batch_thread is not None and self._batch_thread.isRunning():
             self._batch_thread.wait(1000)
-        self.thread_pool.waitForDone(500)
+        self.thread_pool.waitForDone(2000)
+        self._worker_registry.clear()
+        self._active_workers.clear()
         super().closeEvent(event)

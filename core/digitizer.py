@@ -135,7 +135,10 @@ def _finalize_extracted_signal(
 ) -> Union[NDArray, Tuple[NDArray, NDArray]]:
     """Smooth, convert to millivolts, optionally remove baseline wander, and z-score."""
     sig = medfilt(sig, kernel_size=5)
-    win = smoothing_window if smoothing_window <= len(sig) else (len(sig) // 2) * 2 + 1
+    max_odd = len(sig) if len(sig) % 2 == 1 else max(1, len(sig) - 1)
+    win = min(int(smoothing_window), max_odd)
+    if win % 2 == 0:
+        win = max(1, win - 1)
     if win >= 5:
         sig = savgol_filter(sig, window_length=win, polyorder=3)
 

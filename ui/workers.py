@@ -26,11 +26,18 @@ from core.tda_engine import (
 
 
 class WorkerSignals(QObject):
-    """Signals for background workers."""
-    started = Signal()
-    progress = Signal(int, str)  # percentage, status message
-    finished = Signal(object)    # result object
-    error = Signal(str)          # error message traceback
+    """Signals for background workers carrying request_id."""
+    started = Signal(int)
+    progress = Signal(int, int, str)  # request_id, percentage, status message
+    finished = Signal(int, object)    # request_id, result object
+    error = Signal(int, str)          # request_id, error message traceback
+
+
+def _safe_emit_error(signals: WorkerSignals, request_id: int, err_msg: str) -> None:
+    try:
+        signals.error.emit(request_id, err_msg)
+    except Exception:
+        pass
 
 
 class DigitizationWorker(QRunnable):
@@ -49,8 +56,11 @@ class DigitizationWorker(QRunnable):
         continuity_weight: float = 0.01,
         remove_baseline: bool = True,
         calibration: Optional[CalibrationParams] = None,
+        request_id: int = 0,
     ) -> None:
         super().__init__()
+        self.setAutoDelete(False)
+        self.request_id = int(request_id)
         self.signals = WorkerSignals()
         self.image_or_path = image_or_path
         self.y_start = y_start
@@ -62,12 +72,19 @@ class DigitizationWorker(QRunnable):
         self.smoothing_window = smoothing_window
         self.continuity_weight = continuity_weight
         self.remove_baseline = remove_baseline
-        self.calibration = calibration
+        if calibration is not None:
+            self.calibration = CalibrationParams(
+                px_per_mm=calibration.px_per_mm,
+                paper_speed_mm_per_s=calibration.paper_speed_mm_per_s,
+                amplitude_mm_per_mv=calibration.amplitude_mm_per_mv,
+            )
+        else:
+            self.calibration = None
 
     @Slot()
     def run(self) -> None:
         try:
-            self.signals.started.emit()
+            self.signals.started.emit(self.request_id)
             cal = self.calibration if self.calibration is not None else CalibrationParams()
             if self.method == "columnwise":
                 sig_z, sig_mv = extract_signal_columnwise(
@@ -96,13 +113,16 @@ class DigitizationWorker(QRunnable):
                     calibration=cal,
                     return_calibrated=True,
                 )
-            self.signals.finished.emit({
-                "signal": sig_z,
-                "signal_mv": sig_mv,
-                "fs": cal.fs,
-            })
-        except Exception as exc:
-            self.signals.error.emit(traceback.format_exc())
+            self.signals.finished.emit(
+                self.request_id,
+                {
+                    "signal": sig_z,
+                    "signal_mv": sig_mv,
+                    "fs": cal.fs,
+                },
+            )
+        except Exception:
+            _safe_emit_error(self.signals, self.request_id, traceback.format_exc())
 
 
 class AnalysisWorker(QRunnable):
@@ -116,8 +136,11 @@ class AnalysisWorker(QRunnable):
         reference_dgms: Optional[List[np.ndarray]] = None,
         signal_mv: Optional[np.ndarray] = None,
         fs: float = 250.0,
+        request_id: int = 0,
     ) -> None:
         super().__init__()
+        self.setAutoDelete(False)
+        self.request_id = int(request_id)
         self.signals = WorkerSignals()
         self.signal = signal
         self.delay = delay
@@ -129,7 +152,7 @@ class AnalysisWorker(QRunnable):
     @Slot()
     def run(self) -> None:
         try:
-            self.signals.started.emit()
+            self.signals.started.emit(self.request_id)
             # 1. Takens embedding
             cloud = takens_embedding(self.signal, delay=self.delay, dimension=self.dimension)
 
@@ -163,16 +186,24 @@ class AnalysisWorker(QRunnable):
                 "delay": self.delay,
                 "dimension": self.dimension,
             }
-            self.signals.finished.emit(result)
-        except Exception as exc:
-            self.signals.error.emit(traceback.format_exc())
+            self.signals.finished.emit(self.request_id, result)
+        except Exception:
+            _safe_emit_error(self.signals, self.request_id, traceback.format_exc())
 
 
 class ParameterEstimationWorker(QRunnable):
     """Background worker for AMI and FNN computation."""
 
-    def __init__(self, signal: np.ndarray, max_lag: int = 40, max_dim: int = 6) -> None:
+    def __init__(
+        self,
+        signal: np.ndarray,
+        max_lag: int = 40,
+        max_dim: int = 6,
+        request_id: int = 0,
+    ) -> None:
         super().__init__()
+        self.setAutoDelete(False)
+        self.request_id = int(request_id)
         self.signals = WorkerSignals()
         self.signal = signal
         self.max_lag = max_lag
@@ -181,7 +212,7 @@ class ParameterEstimationWorker(QRunnable):
     @Slot()
     def run(self) -> None:
         try:
-            self.signals.started.emit()
+            self.signals.started.emit(self.request_id)
             n = len(self.signal)
             eff_max_lag = min(self.max_lag, max(5, n // 4))
             # AMI
@@ -203,9 +234,9 @@ class ParameterEstimationWorker(QRunnable):
                 "fnn_vals": fnn_vals,
                 "optimal_d": optimal_d,
             }
-            self.signals.finished.emit(result)
-        except Exception as exc:
-            self.signals.error.emit(traceback.format_exc())
+            self.signals.finished.emit(self.request_id, result)
+        except Exception:
+            _safe_emit_error(self.signals, self.request_id, traceback.format_exc())
 
 
 class SurrogateWorker(QRunnable):
@@ -218,8 +249,11 @@ class SurrogateWorker(QRunnable):
         dimension: int,
         n_surrogates: int = 20,
         metric_name: str = "max_h1_persistence",
+        request_id: int = 0,
     ) -> None:
         super().__init__()
+        self.setAutoDelete(False)
+        self.request_id = int(request_id)
         self.signals = WorkerSignals()
         self.signal = signal
         self.delay = delay
@@ -230,7 +264,7 @@ class SurrogateWorker(QRunnable):
     @Slot()
     def run(self) -> None:
         try:
-            self.signals.started.emit()
+            self.signals.started.emit(self.request_id)
             res = aaft_surrogate_test(
                 signal=self.signal,
                 delay=self.delay,
@@ -238,6 +272,6 @@ class SurrogateWorker(QRunnable):
                 n_surrogates=self.n_surrogates,
                 metric_name=self.metric_name,
             )
-            self.signals.finished.emit(res)
-        except Exception as exc:
-            self.signals.error.emit(traceback.format_exc())
+            self.signals.finished.emit(self.request_id, res)
+        except Exception:
+            _safe_emit_error(self.signals, self.request_id, traceback.format_exc())

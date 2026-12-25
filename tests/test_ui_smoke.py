@@ -265,3 +265,87 @@ def test_app_icon_no_svg_buffer_warning(qapp):
     assert icon is not None and not icon.isNull()
     svg_warnings = [m for m in captured_warnings if "qt.svg.draw" in m]
     assert not svg_warnings, f"Unexpected qt.svg.draw warnings: {svg_warnings}"
+
+
+def _drain_qt_workers(window: MainWindow, qapp: QApplication, max_rounds: int = 10) -> None:
+    """Pump Qt event loop until queued background worker chain finishes."""
+    for _ in range(max_rounds):
+        qapp.processEvents()
+        window.thread_pool.waitForDone(10000)
+        qapp.processEvents()
+        if not window._active_workers:
+            break
+
+
+def _assert_right_panel_populated(window: MainWindow) -> None:
+    msg = window.status_bar.currentMessage()
+    assert msg == "Анализ завершён успешно.", f"Unexpected status bar message: {msg!r}"
+
+    assert window.current_signal is not None and len(window.current_signal) > 50
+    sx, sy = window.signal_curve.getData()
+    assert sx is not None and sy is not None and len(sx) == len(window.current_signal)
+    assert np.isfinite(sy).all()
+
+    assert window.current_hrv.get("R_peaks_count", 0) >= 3
+    assert np.isfinite(window.current_hrv.get("HR_mean", float("nan")))
+    hrv_text = window.lbl_hrv_summary.text()
+    assert "R-пиков: —" not in hrv_text
+    assert "ЧСС: —" not in hrv_text
+
+    assert window.current_dgms is not None
+    assert len(window.dgm_h0_scatter.data) > 0
+    assert len(window.dgm_h1_scatter.data) > 0
+
+    for col in range(7):
+        item = window.table_metrics.item(0, col)
+        assert item is not None, f"Missing metrics table item at col {col}"
+        txt = item.text()
+        assert txt != "—", f"Unexpected dash placeholder at col {col}"
+        assert np.isfinite(float(txt))
+
+    assert window.current_cloud is not None and len(window.current_cloud) > 0
+    if window.has_opengl:
+        assert window.gl_scatter.pos is not None
+        assert 0 < len(window.gl_scatter.pos) <= 700
+    else:
+        fx, _ = window.gl_fallback_curve.getData()
+        assert fx is not None and len(fx) > 0
+
+    assert len(window._active_workers) == 0
+
+
+def test_right_panel_end_to_end_pipeline(qapp):
+    """End-to-end test: demo preset and ROIs (crop_h < 320 and crop_h > 320) populate the right panel."""
+    from core.datasets import get_demo_presets
+    from core.digitizer import generate_synthetic_ecg
+
+    window = MainWindow()
+    try:
+        # Case 1: Built-in demo preset (normal sinus)
+        demos = get_demo_presets()
+        assert demos
+        window._load_ecg_by_config(demos[0])
+        _drain_qt_workers(window, qapp)
+        _assert_right_panel_populated(window)
+
+        # Case 2: Synthetic scan with crop_h < 320 (exact full-search Viterbi path)
+        img_rgb, _, _ = generate_synthetic_ecg(
+            ecg_type="normal_sinus", duration_s=4.8, fs=250, noise_level=0.01, add_grid=True
+        )
+        gray = np.mean(img_rgb, axis=2).astype(np.uint8)
+        assert gray.shape == (400, 1200)
+        window.current_image_path = "synth_e2e.png"
+        window.current_image_array = gray
+        window.image_item.setImage(gray)
+        window._clear_rois()
+        window._create_roi(pos=(50, 100), size=(1000, 200), name="Small ROI")
+        _drain_qt_workers(window, qapp)
+        _assert_right_panel_populated(window)
+
+        # Case 3: Synthetic scan with crop_h > 320 (vectorized banded Viterbi path)
+        window._clear_rois()
+        window._create_roi(pos=(50, 10), size=(1000, 380), name="Tall ROI")
+        _drain_qt_workers(window, qapp)
+        _assert_right_panel_populated(window)
+    finally:
+        window.close()
