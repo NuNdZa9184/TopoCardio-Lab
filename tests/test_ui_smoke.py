@@ -3,16 +3,19 @@ Smoke test for TopoCardio Lab UI and export functions.
 Runs headless off-screen test verifying that all tabs and export routines execute without errors.
 """
 
+import importlib.machinery
+import importlib.util
 import os
 import sys
 import tempfile
 import numpy as np
 import pytest
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, qInstallMessageHandler
 from PySide6.QtWidgets import QApplication
 
-from ui.main_window import MainWindow
+from core.datasets import resource_path
+from ui.main_window import MainWindow, load_app_icon
 from ui.export_utils import export_figure_publication, export_table_csv, export_table_xlsx
 
 
@@ -163,7 +166,8 @@ def test_export_utilities(tmp_path):
     wb = openpyxl.load_workbook(xlsx_path)
     assert wb.sheetnames == ["Результаты", "Паспорт эксперимента"]
     ws_res = wb["Результаты"]
-    assert isinstance(ws_res.cell(row=2, column=7).value, float)
+    assert isinstance(ws_res.cell(row=2, column=7).value, (int, float))
+    assert np.isclose(ws_res.cell(row=2, column=7).value, 75.0)
     assert ws_res.cell(row=2, column=6).value == 6
     ws_pass = wb["Паспорт эксперимента"]
     pass_text = "\n".join(str(r[0]) + ":" + str(r[1]) for r in ws_pass.iter_rows(values_only=True))
@@ -213,3 +217,51 @@ def test_batch_table_operations(qapp):
     assert window.batch_table.rowCount() == 0
     assert len(window.batch_dataset_rows) == 0
     window.close()
+
+
+def test_console_free_launcher_import():
+    """Verify TopoCardioLab.pyw imports cleanly and configures project root without launching GUI."""
+    launcher_path = resource_path("TopoCardioLab.pyw")
+    assert os.path.isfile(launcher_path)
+
+    loader = importlib.machinery.SourceFileLoader("topocardio_pyw_launcher", launcher_path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+
+    assert os.path.isdir(mod.BASE_DIR)
+    assert callable(mod.ensure_project_environment)
+    assert callable(mod.launch)
+
+    old_cwd = os.getcwd()
+    try:
+        resolved = mod.ensure_project_environment()
+        assert resolved == mod.BASE_DIR
+        assert mod.BASE_DIR in sys.path
+    finally:
+        os.chdir(old_cwd)
+
+
+def test_app_icon_no_svg_buffer_warning(qapp):
+    """Verify raster icons exist and loading app icon / MainWindow emits no qt.svg.draw warning."""
+    assert os.path.isfile(resource_path("assets/icon.ico"))
+    assert os.path.isfile(resource_path("assets/icon.png"))
+
+    captured_warnings = []
+    prev_handler = None
+
+    def _msg_handler(_mode, _context, message):
+        captured_warnings.append(str(message))
+
+    prev_handler = qInstallMessageHandler(_msg_handler)
+    try:
+        icon = load_app_icon()
+        window = MainWindow()
+        window.close()
+    finally:
+        qInstallMessageHandler(prev_handler)
+
+    assert icon is not None and not icon.isNull()
+    svg_warnings = [m for m in captured_warnings if "qt.svg.draw" in m]
+    assert not svg_warnings, f"Unexpected qt.svg.draw warnings: {svg_warnings}"

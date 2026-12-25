@@ -11,7 +11,7 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.signal import find_peaks
+from scipy.signal import butter, find_peaks, sosfiltfilt
 
 
 def detect_r_peaks(
@@ -19,7 +19,14 @@ def detect_r_peaks(
     fs: float = 250.0,
     refractory_ms: float = 220.0,
 ) -> NDArray[np.intp]:
-    """Detect R-peaks in a 1-D ECG signal using adaptive amplitude & prominence thresholds.
+    """Detect R-peaks in a 1-D ECG signal (positive or negative QRS polarity).
+
+    Uses a zero-phase 5–20 Hz bandpass filter followed by a Pan-Tompkins-style
+    squared-derivative energy envelope and moving-window integration to isolate
+    sharp QRS complexes regardless of lead polarity while suppressing broad ST
+    domes and T waves. Each candidate is then refined to the exact local
+    extremum within ±40 ms on the original signal with dominant-polarity
+    consistency.
 
     Parameters
     ----------
@@ -40,22 +47,98 @@ def detect_r_peaks(
         return np.array([], dtype=int)
 
     s = sig - float(np.median(sig))
-    std = float(np.std(s))
-    p995 = float(np.percentile(s, 99.5))
-    if p995 <= 0.0:
+
+    # Zero-phase 5–20 Hz bandpass filter (suppresses baseline wander, ST domes, T waves)
+    nyq = 0.5 * float(fs)
+    if nyq > 6.0 and len(s) >= 24:
+        low = min(5.0, 0.3 * nyq) / nyq
+        high = min(20.0, 0.85 * nyq) / nyq
+        sos = butter(2, [low, high], btype="bandpass", output="sos")
+        filtered = sosfiltfilt(sos, s)
+    else:
+        filtered = s
+
+    # Polarity-invariant Pan-Tompkins energy envelope (zero phase shift)
+    diff = np.gradient(filtered)
+    energy = diff ** 2
+    win = max(3, int(round(0.080 * float(fs))))
+    if win % 2 == 0:
+        win += 1
+    kernel = np.ones(win, dtype=np.float64) / float(win)
+    envelope = np.convolve(energy, kernel, mode="same")
+
+    emax = float(np.max(envelope))
+    if emax <= 1e-18:
         return np.array([], dtype=int)
 
-    min_distance = max(1, int(round((refractory_ms / 1000.0) * float(fs))))
-    height_thr = max(0.45 * p995, 1.5 * std)
-    prom_thr = max(0.35 * p995, 1.2 * std)
+    # Adaptive thresholding (handles multi-beat ECGs, extrasystoles/AFib, and sparse impulses)
+    p99 = float(np.percentile(envelope, 99.0))
+    ref = emax if p99 < 0.05 * emax else p99
+    base_env = float(np.median(envelope))
+    dyn = max(ref - base_env, 1e-18)
+    mean_env = float(np.mean(envelope))
+    height_thr = base_env + 0.15 * dyn
+    if ref > 3.0 * mean_env:
+        height_thr = max(height_thr, 2.0 * mean_env)
+    prom_thr = 0.10 * dyn
 
-    peaks, _ = find_peaks(
-        s,
+    min_distance = max(1, int(round((refractory_ms / 1000.0) * float(fs))))
+    cand_peaks, _ = find_peaks(
+        envelope,
         distance=min_distance,
         height=height_thr,
         prominence=prom_thr,
     )
-    return peaks.astype(int)
+    if len(cand_peaks) == 0:
+        return np.array([], dtype=int)
+
+    # Refine each candidate to the local extremum within ±40 ms on the original signal
+    half_win = max(1, int(round(0.040 * float(fs))))
+    base_half = max(half_win * 3, int(round(0.120 * float(fs))))
+
+    cand_info = []
+    pos_vals = []
+    neg_vals = []
+    for c in cand_peaks:
+        c_idx = int(c)
+        b_lo = max(0, c_idx - base_half)
+        b_hi = min(len(s), c_idx + base_half + 1)
+        loc_base = float(np.median(s[b_lo:b_hi]))
+
+        lo = max(0, c_idx - half_win)
+        hi = min(len(s), c_idx + half_win + 1)
+        seg = s[lo:hi] - loc_base
+        pos_amp = float(np.max(seg))
+        neg_amp = float(-np.min(seg))
+        cand_info.append((lo, seg, pos_amp, neg_amp))
+        pos_vals.append(pos_amp)
+        neg_vals.append(neg_amp)
+
+    dom_pos = float(np.median(pos_vals)) >= float(np.median(neg_vals))
+
+    refined = []
+    for lo, seg, pos_amp, neg_amp in cand_info:
+        if dom_pos:
+            rel_idx = int(np.argmin(seg)) if neg_amp > 1.3 * max(pos_amp, 1e-12) else int(np.argmax(seg))
+        else:
+            rel_idx = int(np.argmax(seg)) if pos_amp > 1.3 * max(neg_amp, 1e-12) else int(np.argmin(seg))
+        idx = lo + rel_idx
+        score = abs(float(seg[rel_idx]))
+        refined.append((idx, score))
+
+    # Enforce refractory distance after refinement
+    refined.sort(key=lambda item: item[0])
+    kept: list[int] = []
+    kept_scores: list[float] = []
+    for idx, score in refined:
+        if not kept or (idx - kept[-1]) >= min_distance:
+            kept.append(idx)
+            kept_scores.append(score)
+        elif score > kept_scores[-1]:
+            kept[-1] = idx
+            kept_scores[-1] = score
+
+    return np.asarray(kept, dtype=int)
 
 
 def compute_hrv_metrics(

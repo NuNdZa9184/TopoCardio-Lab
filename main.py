@@ -5,7 +5,6 @@ TopoCardio Lab — Топологический анализ данных (TDA) 
 
 from __future__ import annotations
 
-import ctypes
 import os
 import sys
 
@@ -15,10 +14,9 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont, QIcon
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication
-from core.datasets import resource_path
-from ui.main_window import MainWindow
+from ui.main_window import MainWindow, load_app_icon
 
 
 def main() -> None:
@@ -41,10 +39,9 @@ def main() -> None:
     app.setApplicationName("TopoCardio Lab")
     app.setOrganizationName("Scientific TDA Lab")
 
-    # Set application icon from TopoCardio_Lab_icon.svg
-    icon_path = resource_path("TopoCardio_Lab_icon.svg")
-    if os.path.exists(icon_path):
-        app_icon = QIcon(icon_path)
+    # Set application icon from pre-rendered raster assets (avoids qt.svg.draw warning)
+    app_icon = load_app_icon()
+    if app_icon is not None and not app_icon.isNull():
         app.setWindowIcon(app_icon)
 
     # Set default clean typography (Segoe UI / Inter / IBM Plex Sans)
@@ -53,8 +50,8 @@ def main() -> None:
     app.setFont(app_font)
 
     window = MainWindow()
-    if os.path.exists(icon_path):
-        window.setWindowIcon(QIcon(icon_path))
+    if app_icon is not None and not app_icon.isNull():
+        window.setWindowIcon(app_icon)
     window.show()
 
     sys.exit(app.exec())

@@ -4,9 +4,11 @@ TopoCardio Lab — Test Suite for Core Engine Modules.
 
 import os
 import tempfile
+import time
 import numpy as np
 import pytest
 from PIL import Image
+from ripser import ripser
 
 from core.digitizer import (
     CalibrationParams,
@@ -83,6 +85,27 @@ def test_digitization_accuracy_on_synthetic():
     assert eval_c["pearson_r"] > 0.70, f"Column-wise Pearson r {eval_c['pearson_r']} too low"
     assert eval_v["rmse"] < 1.0
     assert eval_c["rmse"] < 1.0
+
+
+def test_viterbi_wide_and_tall_roi_performance():
+    """Verify vectorized banded Viterbi path on a tall/wide synthetic ECG image (400×2000 px)."""
+    img, gt, _ = generate_synthetic_ecg(
+        ecg_type="normal_sinus", duration_s=8.0, fs=250, noise_level=0.0, add_grid=True
+    )
+    assert img.shape == (400, 2000, 3)
+
+    t0 = time.perf_counter()
+    sig_banded = extract_signal_viterbi(img, 0.0, 1.0, 0.05, 0.95, remove_baseline=True)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    print(f"\n[viterbi 400x2000] elapsed={elapsed_ms:.1f} ms")
+
+    sig_exact = extract_signal_viterbi(img, 50, 350, 0.05, 0.95, remove_baseline=True)
+    gt_crop = gt[int(len(gt) * 0.05) : int(len(gt) * 0.95)]
+    gt_bl = remove_baseline_wander(gt_crop, fs=250.0, cutoff_hz=0.5)
+
+    assert np.isfinite(sig_banded).all()
+    assert evaluate_digitization(gt_bl, sig_banded)["pearson_r"] > 0.90
+    assert evaluate_digitization(sig_exact, sig_banded)["pearson_r"] > 0.999
 
 
 def test_calibration_params():
@@ -184,6 +207,38 @@ def test_hrv_edge_cases():
     assert np.isnan(hrv_two["pNN50"])
 
 
+def test_hrv_metrics_on_inverted_ecg():
+    """Verify R-peak detection and HR_mean match on negative (inverted) QRS leads, including broad ST domes."""
+    _, sig_mv, t = generate_synthetic_ecg(
+        ecg_type="normal_sinus", duration_s=8.0, fs=250, noise_level=0.01, add_grid=False
+    )
+    sig_z = (sig_mv - np.mean(sig_mv)) / (np.std(sig_mv) + 1e-8)
+    hrv_pos = compute_hrv_metrics(sig_z, fs=250.0, signal_mv=sig_mv)
+
+    inv_mv = -sig_mv
+    inv_z = (inv_mv - np.mean(inv_mv)) / (np.std(inv_mv) + 1e-8)
+    hrv_neg = compute_hrv_metrics(inv_z, fs=250.0, signal_mv=inv_mv)
+
+    assert hrv_neg["R_peaks_count"] == hrv_pos["R_peaks_count"]
+    assert hrv_neg["R_peaks_count"] >= 8
+    assert np.isclose(hrv_neg["HR_mean"], hrv_pos["HR_mean"], atol=1.0)
+    assert np.isclose(hrv_neg["HR_mean"], 75.0, atol=3.0)
+    assert np.allclose(hrv_neg["r_peaks"], hrv_pos["r_peaks"], atol=2)
+
+    # Add broad positive ST domes after each QRS to confirm domes are ignored
+    st_dome = np.zeros_like(inv_mv)
+    for p_idx in hrv_pos["r_peaks"]:
+        peak_t = t[p_idx]
+        st_dome += 0.45 * np.exp(-0.5 * ((t - (peak_t + 0.14)) / 0.065) ** 2)
+    inv_with_st = inv_mv + st_dome
+    inv_with_st_z = (inv_with_st - np.mean(inv_with_st)) / (np.std(inv_with_st) + 1e-8)
+    hrv_st = compute_hrv_metrics(inv_with_st_z, fs=250.0, signal_mv=inv_with_st)
+
+    assert hrv_st["R_peaks_count"] == hrv_pos["R_peaks_count"]
+    assert np.isclose(hrv_st["HR_mean"], hrv_pos["HR_mean"], atol=1.5)
+    assert np.allclose(hrv_st["r_peaks"], hrv_pos["r_peaks"], atol=2)
+
+
 # ---------------------------------------------------------------------------
 # 2. Embedding Tests (Takens, AMI, FNN)
 # ---------------------------------------------------------------------------
@@ -265,6 +320,55 @@ def test_persistence_computation():
     assert len(h1) > 0
     lifetimes = h1[:, 1] - h1[:, 0]
     assert np.max(lifetimes) > 0.5
+
+
+def test_ripser_landmark_speedup_2000_points():
+    """Verify greedy landmark subsampling speeds up ripser below 250 ms on a 2000-point ECG cloud."""
+    _, sig_mv, _ = generate_synthetic_ecg(
+        ecg_type="normal_sinus", duration_s=8.1, fs=250, noise_level=0.01, add_grid=False
+    )
+    sig_z = (sig_mv - np.mean(sig_mv)) / (np.std(sig_mv) + 1e-8)
+    cloud = takens_embedding(sig_z, delay=6, dimension=3)[:2000]
+    assert cloud.shape == (2000, 3)
+
+    t0 = time.perf_counter()
+    res_raw = ripser(cloud, maxdim=1)
+    t_raw_ms = (time.perf_counter() - t0) * 1000.0
+
+    t1 = time.perf_counter()
+    res = compute_persistence(cloud, maxdim=1)
+    t_opt_ms = (time.perf_counter() - t1) * 1000.0
+
+    raw_h1 = compute_metric("max_h1_persistence", dgms=res_raw["dgms"])
+    opt_h1 = compute_metric("max_h1_persistence", dgms=res["dgms"])
+
+    print(
+        f"\n[ripser 2000 pts] raw={t_raw_ms:.1f} ms, opt={t_opt_ms:.1f} ms, "
+        f"speedup={t_raw_ms - t_opt_ms:.1f} ms, max_h1 raw={raw_h1:.4f} opt={opt_h1:.4f}"
+    )
+    assert t_opt_ms < 250.0
+    assert t_opt_ms < t_raw_ms
+    assert len(res["idx_perm"]) == 350
+    assert len(res["dgms"][0]) == 350
+    assert opt_h1 > 0.5
+    assert np.isclose(opt_h1, raw_h1, rtol=0.15)
+
+    # Also verify a 2500-point ECG cloud finishes below 250 ms
+    _, sig_2500, _ = generate_synthetic_ecg(
+        ecg_type="normal_sinus", duration_s=10.1, fs=250, noise_level=0.01, add_grid=False
+    )
+    sig_2500_z = (sig_2500 - np.mean(sig_2500)) / (np.std(sig_2500) + 1e-8)
+    cloud_2500 = takens_embedding(sig_2500_z, delay=6, dimension=3)[:2500]
+    assert cloud_2500.shape == (2500, 3)
+
+    t2 = time.perf_counter()
+    res_2500 = compute_persistence(cloud_2500, maxdim=1)
+    t_2500_ms = (time.perf_counter() - t2) * 1000.0
+    print(f"[ripser 2500 pts] opt={t_2500_ms:.1f} ms")
+    assert t_2500_ms < 250.0
+    assert len(res_2500["idx_perm"]) == 350
+    assert len(res_2500["dgms"][0]) == 350
+    assert compute_metric("max_h1_persistence", dgms=res_2500["dgms"]) > 0.5
 
 
 def test_metric_registry():

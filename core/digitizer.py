@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Literal, Optional, Tuple, Union
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 from numpy.typing import NDArray
 from PIL import Image
 from scipy.interpolate import interp1d
@@ -312,54 +313,41 @@ def extract_signal_viterbi(
     crop_h, crop_w = inv.shape
     lam = continuity_weight
 
-    # --- forward pass (Viterbi) ---
-    # cost[y, c] = accumulated minimum cost to reach row y at column c
-    cost = np.full((crop_h, crop_w), np.inf, dtype=float)
-    back = np.zeros((crop_h, crop_w), dtype=int)
+    # --- forward pass (Viterbi, fully vectorized) ---
+    # Initialise first column: dark pixels (high inv) -> low cost = -inv.
+    prev_cost = -inv[:, 0].astype(np.float64, copy=True)
+    back = np.zeros((crop_h, crop_w), dtype=np.int32)
+    rows = np.arange(crop_h, dtype=np.intp)
 
-    # initialise first column: cost = -(inverted intensity)
-    # We want dark pixels (high inv) ⇒ low cost, so cost = -inv.
-    cost[:, 0] = -inv[:, 0]
-
-    for c in range(1, crop_w):
-        col_inv = inv[:, c]  # (crop_h,)
-        prev_cost = cost[:, c - 1]  # (crop_h,)
-
-        # For efficiency we vectorise over rows.  For each candidate row y
-        # we find the best predecessor row y_prev.
-        # Total cost = prev_cost[y_prev] + lam*(y - y_prev)^2 - col_inv[y]
-        #
-        # To keep memory bounded for very tall crops we use a band search
-        # (±band rows).  For most ECG images crop_h < 1000 so full search
-        # is fine.
-        if crop_h <= 1500:
-            # full search — simple and exact
-            rows = np.arange(crop_h)
-            # transition[y, y_prev] = prev_cost[y_prev] + lam*(y-y_prev)^2
-            diff = rows[:, None] - rows[None, :]  # (crop_h, crop_h)
-            trans = prev_cost[None, :] + lam * (diff ** 2)
+    if crop_h <= 320:
+        # Exact full search with penalty matrix precomputed once
+        penalty = lam * ((rows[:, None] - rows[None, :]).astype(np.float64) ** 2)
+        trans = np.empty((crop_h, crop_h), dtype=np.float64)
+        for c in range(1, crop_w):
+            np.add(penalty, prev_cost[None, :], out=trans)
             best_prev = np.argmin(trans, axis=1)
-            best_trans = trans[rows, best_prev]
-        else:
-            # banded search for very large images
-            band = 150
-            best_prev = np.zeros(crop_h, dtype=int)
-            best_trans = np.full(crop_h, np.inf)
-            for y in range(crop_h):
-                lo = max(0, y - band)
-                hi = min(crop_h, y + band + 1)
-                cands = np.arange(lo, hi)
-                vals = prev_cost[lo:hi] + lam * ((y - cands) ** 2)
-                idx = np.argmin(vals)
-                best_prev[y] = lo + idx
-                best_trans[y] = vals[idx]
-
-        cost[:, c] = best_trans - col_inv
-        back[:, c] = best_prev
+            prev_cost = trans[rows, best_prev] - inv[:, c]
+            back[:, c] = best_prev
+    else:
+        # Vectorized banded search (±band rows) for tall/wide ROIs
+        band = 150
+        band_width = 2 * band + 1
+        offsets = np.arange(-band, band + 1, dtype=np.intp)
+        band_penalty = lam * (offsets.astype(np.float64) ** 2)
+        padded = np.full(crop_h + 2 * band, np.inf, dtype=np.float64)
+        trans = np.empty((crop_h, band_width), dtype=np.float64)
+        windows = sliding_window_view(padded, band_width)
+        for c in range(1, crop_w):
+            padded[band : band + crop_h] = prev_cost
+            np.add(windows, band_penalty[None, :], out=trans)
+            rel_best = np.argmin(trans, axis=1)
+            best_prev = rows + (rel_best - band)
+            prev_cost = trans[rows, rel_best] - inv[:, c]
+            back[:, c] = best_prev
 
     # --- backtrack ---
     path = np.zeros(crop_w, dtype=int)
-    path[-1] = np.argmin(cost[:, -1])
+    path[-1] = int(np.argmin(prev_cost))
     for c in range(crop_w - 2, -1, -1):
         path[c] = back[path[c + 1], c + 1]
 

@@ -45,8 +45,35 @@ def compute_metric(name: str, **kwargs):
 # Core persistence computation
 # ---------------------------------------------------------------------------
 
-def compute_persistence(point_cloud: ArrayLike, maxdim: int = 1) -> dict:
+def _farthest_point_subsample(point_cloud: np.ndarray, n_points: int) -> tuple[np.ndarray, np.ndarray]:
+    """Select *n_points* greedy farthest-point landmarks in pure NumPy (O(k * N))."""
+    n = len(point_cloud)
+    if n <= n_points:
+        return point_cloud, np.arange(n, dtype=np.intp)
+    selected = np.empty(n_points, dtype=np.intp)
+    selected[0] = 0
+    diff = point_cloud - point_cloud[0]
+    min_d2 = np.einsum("ij,ij->i", diff, diff)
+    for i in range(1, n_points):
+        idx = int(np.argmax(min_d2))
+        selected[i] = idx
+        diff = point_cloud - point_cloud[idx]
+        d2 = np.einsum("ij,ij->i", diff, diff)
+        np.minimum(min_d2, d2, out=min_d2)
+    return point_cloud[selected], selected
+
+
+def compute_persistence(
+    point_cloud: ArrayLike,
+    maxdim: int = 1,
+    max_points: int = 400,
+    n_perm: int = 350,
+) -> dict:
     """Run Vietoris–Rips persistence via *ripser*.
+
+    For large point clouds (``len(point_cloud) > max_points``), uses greedy
+    farthest-point landmark subsampling (``n_perm``) in pure NumPy to preserve
+    attractor topology while keeping computation fast for interactive ROI updates.
 
     Parameters
     ----------
@@ -54,6 +81,10 @@ def compute_persistence(point_cloud: ArrayLike, maxdim: int = 1) -> dict:
         The point cloud (e.g. a Takens embedding).
     maxdim : int
         Maximum homology dimension to compute.
+    max_points : int
+        Threshold above which greedy farthest-point subsampling is enabled.
+    n_perm : int
+        Number of landmark points kept when subsampling.
 
     Returns
     -------
@@ -62,6 +93,12 @@ def compute_persistence(point_cloud: ArrayLike, maxdim: int = 1) -> dict:
         persistence diagrams (one ``ndarray`` per dimension).
     """
     point_cloud = np.asarray(point_cloud, dtype=np.float64)
+    if len(point_cloud) > max_points:
+        eff_n_perm = min(int(n_perm), len(point_cloud))
+        landmarks, idx_perm = _farthest_point_subsample(point_cloud, eff_n_perm)
+        res = ripser(landmarks, maxdim=maxdim)
+        res["idx_perm"] = idx_perm
+        return res
     return ripser(point_cloud, maxdim=maxdim)
 
 

@@ -6,6 +6,7 @@ Desktop Scientific Workstation for Topological Data Analysis of ECG signals.
 from __future__ import annotations
 
 import os
+import re
 import sys
 import traceback
 from typing import Any, Dict, List, Optional, Tuple
@@ -13,8 +14,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.opengl import GLScatterPlotItem, GLViewWidget
-from PySide6.QtCore import QThread, QThreadPool, QTimer, Qt, Signal, Slot
-from PySide6.QtGui import QAction, QColor, QFont, QIcon
+from PySide6.QtCore import QByteArray, QRectF, QThread, QThreadPool, QTimer, Qt, Signal, Slot
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -90,6 +91,47 @@ from ui.workers import (
 pg.setConfigOptions(antialias=True, imageAxisOrder="row-major")
 
 
+def load_app_icon() -> Optional[QIcon]:
+    """Load pre-rendered raster app icon to avoid Qt SVG blur-filter buffer warnings.
+
+    Prefers ``assets/icon.ico`` on Windows and ``assets/icon.png`` elsewhere,
+    with a bounded 256×256 SVG fallback that strips blur filter attributes.
+    """
+    candidates = (
+        ["assets/icon.ico", "assets/icon.png"]
+        if sys.platform == "win32"
+        else ["assets/icon.png", "assets/icon.ico"]
+    )
+    for rel_path in candidates:
+        icon_path = resource_path(rel_path)
+        if os.path.isfile(icon_path):
+            icon = QIcon(icon_path)
+            if not icon.isNull():
+                return icon
+
+    svg_path = resource_path("TopoCardio_Lab_icon.svg")
+    if os.path.isfile(svg_path):
+        try:
+            from PySide6.QtSvg import QSvgRenderer
+
+            with open(svg_path, "r", encoding="utf-8") as fh:
+                svg_text = fh.read()
+            cleaned_svg = re.sub(r'\s+filter="url\([^)]*\)"', "", svg_text)
+            renderer = QSvgRenderer(QByteArray(cleaned_svg.encode("utf-8")))
+            if renderer.isValid():
+                pixmap = QPixmap(256, 256)
+                pixmap.fill(Qt.transparent)
+                painter = QPainter(pixmap)
+                painter.setRenderHint(QPainter.Antialiasing, True)
+                painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                renderer.render(painter, QRectF(0, 0, 256, 256))
+                painter.end()
+                return QIcon(pixmap)
+        except Exception:
+            pass
+    return None
+
+
 class MainWindow(QMainWindow):
     """Main window of TopoCardio Lab."""
 
@@ -98,10 +140,10 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("TopoCardio Lab — Топологический анализ ЭКГ (TDA)")
         self.resize(1400, 900)
 
-        # Set Window Icon from TopoCardio_Lab_icon.svg if present
-        icon_path = resource_path("TopoCardio_Lab_icon.svg")
-        if os.path.exists(icon_path):
-            self.setWindowIcon(QIcon(icon_path))
+        # Set Window Icon from pre-rendered raster assets (avoids qt.svg.draw warning)
+        app_icon = load_app_icon()
+        if app_icon is not None and not app_icon.isNull():
+            self.setWindowIcon(app_icon)
 
         self.thread_pool = QThreadPool.globalInstance()
 
@@ -144,6 +186,15 @@ class MainWindow(QMainWindow):
         self.rotation_timer = QTimer(self)
         self.rotation_timer.timeout.connect(self._rotate_3d_view)
         self.current_azimuth = 45.0
+
+        # ROI debounce & stale-result cancellation
+        self._roi_debounce_timer = QTimer(self)
+        self._roi_debounce_timer.setSingleShot(True)
+        self._roi_debounce_timer.setInterval(150)
+        self._roi_debounce_timer.timeout.connect(self._trigger_reanalysis)
+        self._analysis_request_id: int = 0
+        self._gl_ref_visible: bool = False
+        self._gl_ref_dirty: bool = False
 
         self._build_ui()
         self._apply_styling()
@@ -389,9 +440,10 @@ class MainWindow(QMainWindow):
         try:
             self.gl_view = GLViewWidget()
             self.gl_view.setCameraPosition(distance=10, elevation=25, azimuth=45)
-            self.gl_ref_scatter = GLScatterPlotItem()
+            self.gl_ref_scatter = GLScatterPlotItem(glOptions="translucent")
+            self.gl_ref_scatter.setVisible(False)
             self.gl_view.addItem(self.gl_ref_scatter)
-            self.gl_scatter = GLScatterPlotItem()
+            self.gl_scatter = GLScatterPlotItem(glOptions="opaque")
             self.gl_view.addItem(self.gl_scatter)
             attractor_layout.addWidget(self.gl_view)
             self.has_opengl = True
@@ -400,6 +452,14 @@ class MainWindow(QMainWindow):
             self.gl_fallback_plot = pg.PlotWidget()
             self.gl_fallback_plot.setLabel("bottom", "x(t)")
             self.gl_fallback_plot.setLabel("left", "x(t+τ)")
+            self.gl_fallback_ref_curve = self.gl_fallback_plot.plot(
+                pen=pg.mkPen(QColor(96, 165, 250, 110), width=1),
+                name="Эталон (Норма)",
+            )
+            self.gl_fallback_ref_curve.setVisible(False)
+            self.gl_fallback_curve = self.gl_fallback_plot.plot(
+                pen=pg.mkPen("#3388ff", width=1),
+            )
             attractor_layout.addWidget(self.gl_fallback_plot)
 
         # Auto-rotation & Reference overlay checkboxes
@@ -1130,11 +1190,11 @@ class MainWindow(QMainWindow):
         roi = pg.RectROI(pos, size, pen=pg.mkPen(color_hex, width=2.5))
         roi.addScaleHandle([1, 1], [0, 0])
         roi.addScaleHandle([0, 0], [1, 1])
-        roi.sigRegionChangeFinished.connect(lambda: self._on_roi_changed(roi))
+        roi.sigRegionChangeFinished.connect(lambda _r=None, r=roi: self._on_roi_changed(r, debounced=True))
         self.image_plot_widget.addItem(roi)
         self.rois.append(roi)
         self.active_roi_index = len(self.rois) - 1
-        self._on_roi_changed(roi)
+        self._on_roi_changed(roi, debounced=False)
         return roi
 
     def _on_add_roi(self) -> None:
@@ -1156,18 +1216,25 @@ class MainWindow(QMainWindow):
         self.rois.pop(self.active_roi_index)
         self.active_roi_index = max(0, len(self.rois) - 1)
         if self.rois:
-            self._on_roi_changed(self.rois[self.active_roi_index])
+            self._on_roi_changed(self.rois[self.active_roi_index], debounced=False)
 
     def _clear_rois(self) -> None:
+        self._roi_debounce_timer.stop()
+        self._analysis_request_id += 1
         for roi in self.rois:
             self.image_plot_widget.removeItem(roi)
         self.rois.clear()
         self.active_roi_index = 0
 
-    def _on_roi_changed(self, roi: pg.RectROI) -> None:
+    def _on_roi_changed(self, roi: pg.RectROI, debounced: bool = True) -> None:
         if roi in self.rois:
             self.active_roi_index = self.rois.index(roi)
-        self._trigger_reanalysis()
+        self._analysis_request_id += 1
+        if debounced:
+            self._roi_debounce_timer.start(150)
+        else:
+            self._roi_debounce_timer.stop()
+            self._trigger_reanalysis()
 
     # -------------------------------------------------------------------------
     # Processing Pipeline (Digitization -> Embedding -> TDA)
@@ -1218,11 +1285,20 @@ class MainWindow(QMainWindow):
             calibration=self.calibration,
         )
 
-        worker.signals.finished.connect(self._on_digitization_finished)
-        worker.signals.error.connect(self._on_worker_error)
+        self._analysis_request_id += 1
+        req_id = self._analysis_request_id
+
+        worker.signals.finished.connect(
+            lambda payload, rid=req_id: self._on_digitization_finished(payload, request_id=rid)
+        )
+        worker.signals.error.connect(
+            lambda err, rid=req_id: self._on_worker_error(err, request_id=rid)
+        )
         self.thread_pool.start(worker)
 
-    def _on_digitization_finished(self, payload: Any) -> None:
+    def _on_digitization_finished(self, payload: Any, request_id: Optional[int] = None) -> None:
+        if request_id is not None and request_id != self._analysis_request_id:
+            return
         self.progress_bar.setVisible(False)
         if isinstance(payload, dict):
             signal = payload["signal"]
@@ -1237,24 +1313,30 @@ class MainWindow(QMainWindow):
         self.current_raw_mitbih_mv = None
         self.current_signal = signal
         self._update_signal_plot(signal)
-        self._trigger_reembedding()
+        self._trigger_reembedding(request_id=request_id)
 
     def _update_signal_plot(self, signal: np.ndarray, fs: Optional[float] = None) -> None:
         if fs is None:
-            # Derive time in ms from calibration
-            time_ms = np.array([self.calibration.px_to_ms(i) for i in range(len(signal))])
+            # Derive time in ms from calibration (vectorized)
+            time_ms = np.arange(len(signal), dtype=np.float64) * self.calibration.px_to_ms(1.0)
             self.signal_curve.setData(time_ms, signal)
             self.signal_plot_widget.setLabel("bottom", "Время (мс)")
         else:
-            time_s = np.arange(len(signal)) / fs
+            time_s = np.arange(len(signal), dtype=np.float64) / fs
             self.signal_curve.setData(time_s, signal)
             self.signal_plot_widget.setLabel("bottom", "Время (с)")
         self._update_r_peaks_overlay()
 
-    def _trigger_reembedding(self) -> None:
+    def _trigger_reembedding(self, request_id: Optional[int] = None) -> None:
         """Run Takens embedding and Ripser persistence on current signal."""
         if self.current_signal is None or len(self.current_signal) < 20:
             return
+
+        if request_id is None:
+            self._analysis_request_id += 1
+            req_id = self._analysis_request_id
+        else:
+            req_id = request_id
 
         tau = self.spin_tau.value()
         dim = self.spin_dim.value()
@@ -1270,11 +1352,17 @@ class MainWindow(QMainWindow):
             signal_mv=self.current_signal_mv,
             fs=self.current_fs,
         )
-        worker.signals.finished.connect(self._on_analysis_finished)
-        worker.signals.error.connect(self._on_worker_error)
+        worker.signals.finished.connect(
+            lambda res, rid=req_id: self._on_analysis_finished(res, request_id=rid)
+        )
+        worker.signals.error.connect(
+            lambda err, rid=req_id: self._on_worker_error(err, request_id=rid)
+        )
         self.thread_pool.start(worker)
 
-    def _on_analysis_finished(self, result: dict) -> None:
+    def _on_analysis_finished(self, result: dict, request_id: Optional[int] = None) -> None:
+        if request_id is not None and request_id != self._analysis_request_id:
+            return
         self.progress_bar.setVisible(False)
         self.current_cloud = result["cloud"]
         self.current_dgms = result["dgms"]
@@ -1295,11 +1383,13 @@ class MainWindow(QMainWindow):
         self._update_metrics_table(self.current_metrics)
 
         # Update Tab 2 parameter estimation curves
-        self._update_parameter_curves()
+        self._update_parameter_curves(request_id=request_id)
 
         self.status_bar.showMessage("Анализ завершён успешно.")
 
-    def _on_worker_error(self, err_msg: str) -> None:
+    def _on_worker_error(self, err_msg: str, request_id: Optional[int] = None) -> None:
+        if request_id is not None and request_id != self._analysis_request_id:
+            return
         self.progress_bar.setVisible(False)
         self.status_bar.showMessage("Ошибка вычислений")
         print("Worker error:\n", err_msg, file=sys.stderr)
@@ -1326,9 +1416,9 @@ class MainWindow(QMainWindow):
             return
 
         if self.current_signal_is_mitbih and self.current_fs > 0.0:
-            x_coords = peaks / self.current_fs
+            x_coords = peaks.astype(np.float64) / self.current_fs
         else:
-            x_coords = np.array([self.calibration.px_to_ms(int(p)) for p in peaks], dtype=np.float64)
+            x_coords = peaks.astype(np.float64) * self.calibration.px_to_ms(1.0)
         y_coords = self.current_signal[peaks]
         self.r_peaks_scatter.setData(x=x_coords, y=y_coords)
 
@@ -1357,13 +1447,19 @@ class MainWindow(QMainWindow):
         if self.current_cloud is not None:
             self._update_3d_attractor(self.current_cloud)
 
-    def _to_3d_points(self, cloud: np.ndarray) -> np.ndarray:
+    def _to_3d_points(self, cloud: np.ndarray, max_points: int = 700) -> np.ndarray:
         n_pts = len(cloud)
         if n_pts == 0:
-            return np.empty((0, 3), dtype=np.float64)
+            return np.empty((0, 3), dtype=np.float32)
+        if n_pts > max_points:
+            idx = np.linspace(0, n_pts - 1, max_points, dtype=int)
+            cloud = cloud[idx]
+            n_pts = max_points
         if cloud.shape[1] >= 3:
-            return cloud[:, :3]
-        return np.column_stack([cloud[:, 0], cloud[:, 1], np.zeros(n_pts)])
+            pts = cloud[:, :3]
+        else:
+            pts = np.column_stack([cloud[:, 0], cloud[:, 1], np.zeros(n_pts)])
+        return np.ascontiguousarray(pts, dtype=np.float32)
 
     def _update_3d_attractor(self, cloud: np.ndarray) -> None:
         overlay = (
@@ -1373,48 +1469,62 @@ class MainWindow(QMainWindow):
             and len(self.reference_cloud) > 0
         )
 
-        if not self.has_opengl:
-            # 2D fallback
-            self.gl_fallback_plot.clear()
-            if overlay:
-                self.gl_fallback_plot.plot(
-                    self.reference_cloud[:, 0],
-                    self.reference_cloud[:, 1],
-                    pen=pg.mkPen(QColor(96, 165, 250, 110), width=1),
-                    name="Эталон (Норма)",
-                )
-                self.gl_fallback_plot.plot(
-                    cloud[:, 0],
-                    cloud[:, 1],
-                    pen=pg.mkPen("#ff4444", width=1.4),
-                    name="Текущий ROI",
-                )
-            else:
-                self.gl_fallback_plot.plot(cloud[:, 0], cloud[:, 1], pen=pg.mkPen("#3388ff", width=1))
-            return
-
-        n_pts = len(cloud)
+        pts = self._to_3d_points(cloud, max_points=700)
+        n_pts = len(pts)
         if n_pts == 0:
             return
 
-        pts = self._to_3d_points(cloud)
+        if not self.has_opengl:
+            # 2D fallback updated via setData without clearing/recreating items
+            if overlay:
+                if self._gl_ref_dirty or not self._gl_ref_visible:
+                    ref_pts = self._to_3d_points(self.reference_cloud, max_points=700)
+                    self.gl_fallback_ref_curve.setData(ref_pts[:, 0], ref_pts[:, 1])
+                    self.gl_fallback_ref_curve.setVisible(True)
+                    self._gl_ref_visible = True
+                    self._gl_ref_dirty = False
+                self.gl_fallback_curve.setData(
+                    pts[:, 0], pts[:, 1], pen=pg.mkPen("#ff4444", width=1.4)
+                )
+            else:
+                if self._gl_ref_visible:
+                    self.gl_fallback_ref_curve.setVisible(False)
+                    self._gl_ref_visible = False
+                self.gl_fallback_curve.setData(
+                    pts[:, 0], pts[:, 1], pen=pg.mkPen("#3388ff", width=1)
+                )
+            return
 
         if overlay:
-            ref_pts = self._to_3d_points(self.reference_cloud)
-            ref_colors = np.tile(np.array([0.45, 0.72, 0.92, 0.35]), (len(ref_pts), 1))
-            self.gl_ref_scatter.setData(pos=ref_pts, color=ref_colors, size=3.5, pxMode=True)
+            if self._gl_ref_dirty or not self._gl_ref_visible:
+                ref_pts = self._to_3d_points(self.reference_cloud, max_points=700)
+                self.gl_ref_scatter.setData(
+                    pos=ref_pts,
+                    color=(0.45, 0.72, 0.92, 0.35),
+                    size=3.5,
+                    pxMode=True,
+                )
+                self.gl_ref_scatter.setVisible(True)
+                self._gl_ref_visible = True
+                self._gl_ref_dirty = False
 
-            cur_colors = np.tile(np.array([1.0, 0.25, 0.25, 0.90]), (n_pts, 1))
-            self.gl_scatter.setData(pos=pts, color=cur_colors, size=4.5, pxMode=True)
+            self.gl_scatter.setData(
+                pos=pts,
+                color=(1.0, 0.25, 0.25, 0.90),
+                size=4.5,
+                pxMode=True,
+            )
         else:
-            self.gl_ref_scatter.setData(pos=np.empty((0, 3)))
+            if self._gl_ref_visible:
+                self.gl_ref_scatter.setVisible(False)
+                self._gl_ref_visible = False
             # Time gradient colors: Blue -> Cyan -> Yellow -> Red
-            t_norm = np.linspace(0, 1, n_pts)
-            colors = np.zeros((n_pts, 4))
+            t_norm = np.linspace(0.0, 1.0, n_pts, dtype=np.float32)
+            colors = np.empty((n_pts, 4), dtype=np.float32)
             colors[:, 0] = t_norm
-            colors[:, 1] = np.sin(np.pi * t_norm)
+            colors[:, 1] = np.sin(np.float32(np.pi) * t_norm)
             colors[:, 2] = 1.0 - t_norm
-            colors[:, 3] = 0.8
+            colors[:, 3] = 1.0
             self.gl_scatter.setData(pos=pts, color=colors, size=4.0, pxMode=True)
 
     def _rotate_3d_view(self) -> None:
@@ -1511,6 +1621,7 @@ class MainWindow(QMainWindow):
 
         self.reference_dgms = self.current_dgms
         self.reference_cloud = self.current_cloud.copy() if self.current_cloud is not None else None
+        self._gl_ref_dirty = True
         src_name = os.path.basename(self.current_image_path or "Скан")
         self.reference_label = f"{src_name} (ROI #{self.active_roi_index + 1})"
         self.lbl_reference_status.setText(f"Эталон: {self.reference_label}")
@@ -1534,22 +1645,30 @@ class MainWindow(QMainWindow):
         self.spin_tau.setValue(optimal_tau)
         self.status_bar.showMessage(f"Оптимальный τ по 1-му минимуму AMI: {optimal_tau}")
 
-    def _update_parameter_curves(self) -> None:
+    def _update_parameter_curves(self, request_id: Optional[int] = None) -> None:
         if self.current_signal is None or len(self.current_signal) < 20:
             self.lbl_ami_opt.setText("Оптимальный τ (1-й локальный минимум): недостаточно данных")
             self.lbl_fnn_opt.setText("Оптимальная размерность вложения d: недостаточно данных")
             return
 
+        req_id = self._analysis_request_id if request_id is None else request_id
+
         self.lbl_ami_opt.setText("Оптимальный τ (1-й локальный минимум AMI): расчёт...")
         self.lbl_fnn_opt.setText("Оптимальная размерность вложения d: расчёт...")
 
         worker = ParameterEstimationWorker(self.current_signal, max_lag=40, max_dim=6)
-        worker.signals.finished.connect(self._on_param_estimation_finished)
-        worker.signals.error.connect(self._on_param_estimation_error)
+        worker.signals.finished.connect(
+            lambda res, rid=req_id: self._on_param_estimation_finished(res, request_id=rid)
+        )
+        worker.signals.error.connect(
+            lambda err, rid=req_id: self._on_param_estimation_error(err, request_id=rid)
+        )
         self.thread_pool.start(worker)
 
     @Slot(object)
-    def _on_param_estimation_finished(self, res: dict) -> None:
+    def _on_param_estimation_finished(self, res: dict, request_id: Optional[int] = None) -> None:
+        if request_id is not None and request_id != self._analysis_request_id:
+            return
         # AMI
         ami_vals = res["ami_vals"]
         opt_tau = res["optimal_tau"]
@@ -1566,7 +1685,9 @@ class MainWindow(QMainWindow):
         self.lbl_fnn_opt.setText(f"Оптимальная размерность вложения d (FNN < 1%): {opt_d}")
 
     @Slot(str)
-    def _on_param_estimation_error(self, err_msg: str) -> None:
+    def _on_param_estimation_error(self, err_msg: str, request_id: Optional[int] = None) -> None:
+        if request_id is not None and request_id != self._analysis_request_id:
+            return
         self.lbl_ami_opt.setText("Оптимальный τ (1-й локальный минимум AMI): ошибка расчёта")
         self.lbl_fnn_opt.setText("Оптимальная размерность вложения d: ошибка расчёта")
         print("Parameter estimation error:\n", err_msg, file=sys.stderr)
@@ -2045,6 +2166,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         """Ensure all background workers are stopped on close."""
+        self._roi_debounce_timer.stop()
         self.rotation_timer.stop()
         if self._batch_thread is not None and self._batch_thread.isRunning():
             self._batch_thread.wait(1000)
