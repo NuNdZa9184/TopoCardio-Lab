@@ -331,6 +331,73 @@ def test_hrv_low_fs_and_short_flat_signals():
     assert np.isnan(hrv_bad_fs["HR_mean"])
 
 
+def test_hrv_single_outlier_artifact_robustness():
+    """Verify a single sharp 5x edge artifact spike does not suppress normal QRS detection."""
+    fs = 250.0
+    _, sig_mv, t = generate_synthetic_ecg(
+        ecg_type="normal_sinus", duration_s=8.0, fs=int(fs), noise_level=0.01, add_grid=False
+    )
+    sig_z = (sig_mv - np.mean(sig_mv)) / (np.std(sig_mv) + 1e-8)
+    hrv_ref = compute_hrv_metrics(sig_z, fs=fs, signal_mv=sig_mv)
+    ref_peaks = hrv_ref["r_peaks"]
+    assert len(ref_peaks) == 10
+
+    # Inject a single sharp 5.0 mV artifact spike near the left edge (5x normal R wave)
+    artifact = 5.0 * np.exp(-0.5 * ((t - 0.06) / 0.008) ** 2)
+    sig_art = sig_mv + artifact
+    sig_art_z = (sig_art - np.mean(sig_art)) / (np.std(sig_art) + 1e-8)
+    hrv_art = compute_hrv_metrics(sig_art_z, fs=fs, signal_mv=sig_art)
+    det_peaks = hrv_art["r_peaks"]
+
+    matched = 0
+    for rp in ref_peaks:
+        min_diff_ms = float(np.min(np.abs(det_peaks - rp))) / fs * 1000.0
+        assert min_diff_ms <= 20.0, f"Missed QRS peak at {rp} (nearest={min_diff_ms:.1f} ms)"
+        matched += 1
+
+    print(
+        f"\n[HRV outlier 5x] matched={matched}/{len(ref_peaks)}, "
+        f"total_detected={len(det_peaks)}, HR_mean={hrv_art['HR_mean']:.1f} bpm"
+    )
+
+
+def test_hrv_mixed_polarity_r_amplitude():
+    """Verify alternating positive/negative QRS complexes are all detected and R_amp_mV does not cancel."""
+    fs = 250.0
+    duration_s = 8.0
+    t = np.linspace(0.0, duration_s, int(duration_s * fs), endpoint=False)
+    sig_mv = np.zeros_like(t)
+
+    beat_times = np.arange(0.4, duration_s, 0.8)  # 10 beats at 75 bpm
+    for i, bt in enumerate(beat_times):
+        sign = 1.0 if i % 2 == 0 else -1.0
+        sig_mv += sign * 1.0 * np.exp(-0.5 * ((t - bt) / 0.008) ** 2)
+        sig_mv += sign * 0.25 * np.exp(-0.5 * ((t - (bt + 0.22)) / 0.055) ** 2)
+
+    sig_z = (sig_mv - np.mean(sig_mv)) / (np.std(sig_mv) + 1e-8)
+    hrv = compute_hrv_metrics(sig_z, fs=fs, signal_mv=sig_mv)
+
+    assert hrv["R_peaks_count"] == 10
+    assert np.isclose(hrv["HR_mean"], 75.0, atol=2.0)
+    assert hrv["R_amp_mV"] >= 0.7, f"Mixed-polarity R_amp_mV cancelled: {hrv['R_amp_mV']}"
+
+    # Two-beat mixed case: 1 positive (+1.0 mV) and 1 negative (-1.0 mV)
+    t2 = np.linspace(0.0, 2.0, int(2.0 * fs), endpoint=False)
+    two_mixed = (
+        1.0 * np.exp(-0.5 * ((t2 - 0.5) / 0.008) ** 2)
+        - 1.0 * np.exp(-0.5 * ((t2 - 1.3) / 0.008) ** 2)
+    )
+    two_z = (two_mixed - np.mean(two_mixed)) / (np.std(two_mixed) + 1e-8)
+    hrv_two = compute_hrv_metrics(two_z, fs=fs, signal_mv=two_mixed)
+    assert hrv_two["R_peaks_count"] == 2
+    assert hrv_two["R_amp_mV"] >= 0.7, f"2-beat mixed R_amp_mV cancelled: {hrv_two['R_amp_mV']}"
+
+    print(
+        f"\n[HRV mixed polarity] 10-beat count={hrv['R_peaks_count']}, R_amp={hrv['R_amp_mV']:.3f} mV; "
+        f"2-beat count={hrv_two['R_peaks_count']}, R_amp={hrv_two['R_amp_mV']:.3f} mV"
+    )
+
+
 # ---------------------------------------------------------------------------
 # 2. Embedding Tests (Takens, AMI, FNN)
 # ---------------------------------------------------------------------------

@@ -97,22 +97,49 @@ def detect_r_peaks(
     kernel = np.ones(win, dtype=np.float64) / float(win)
     envelope = np.convolve(energy, kernel, mode="same")
 
-    emax = float(np.max(envelope))
-    if emax <= 1e-18:
+    # 4. Outlier-robust adaptive threshold + physiological refractory period
+    # Never scale from global np.max(envelope), so a single 4x–5x edge artifact
+    # cannot suppress normal QRS complexes in the same window.
+    base_env = float(np.median(envelope))
+    above_base = envelope[envelope > base_env]
+    if len(above_base) == 0 or float(np.percentile(above_base, 95.0)) <= 1e-18:
         return np.array([], dtype=int)
 
-    # 4. Adaptive threshold + physiological refractory period
-    p99 = float(np.percentile(envelope, 99.0))
-    ref = emax if p99 < 0.05 * emax else p99
-    base_env = float(np.median(envelope))
+    min_distance = max(1, int(round((float(refractory_ms) / 1000.0) * fs_f)))
+    mad_env = float(np.median(np.abs(envelope - base_env)))
+    p95 = float(np.percentile(envelope, 95.0))
+    if p95 > base_env + 1e-18:
+        soft_scale = p95 - base_env
+    else:
+        soft_scale = float(np.median(above_base)) - base_env
+
+    soft_thr = base_env + max(3.0 * mad_env, 0.01 * soft_scale, 1e-18)
+    raw_peaks, _ = find_peaks(envelope, distance=min_distance, height=soft_thr)
+    if len(raw_peaks) == 0:
+        return np.array([], dtype=int)
+
+    peak_energies = np.sort(envelope[raw_peaks])[::-1]
+    duration_s = len(s) / fs_f
+    if len(peak_energies) == 1:
+        ref = float(peak_energies[0])
+    elif len(peak_energies) == 2:
+        ref = (
+            float(peak_energies[1])
+            if peak_energies[0] > 6.0 * max(peak_energies[1], 1e-18)
+            else float(np.median(peak_energies))
+        )
+    else:
+        k = max(3, min(len(peak_energies), int(round(duration_s * 0.8))))
+        ref = float(np.median(peak_energies[:k]))
+
     dyn = max(ref - base_env, 1e-18)
-    mean_env = float(np.mean(envelope))
+    clipped_env = np.minimum(envelope, base_env + 2.0 * dyn)
+    robust_mean = float(np.mean(clipped_env))
     height_thr = base_env + 0.18 * dyn
-    if ref > 3.0 * mean_env:
-        height_thr = max(height_thr, 2.0 * mean_env)
+    if ref > 3.0 * robust_mean:
+        height_thr = max(height_thr, 1.5 * robust_mean)
     prom_thr = 0.12 * dyn
 
-    min_distance = max(1, int(round((float(refractory_ms) / 1000.0) * fs_f)))
     cand_peaks, _ = find_peaks(
         envelope,
         distance=min_distance,
@@ -222,11 +249,16 @@ def compute_hrv_metrics(
     }
 
     if r_count >= 1 and sig_mv_arr is not None and np.all(np.isfinite(sig_mv_arr)):
-        local_amps = [
-            float(sig_mv_arr[int(p)] - _local_baseline(sig_mv_arr, int(p), float(fs)))
-            for p in peaks
-        ]
-        result["R_amp_mV"] = float(np.mean(local_amps))
+        amps = np.array(
+            [
+                float(sig_mv_arr[int(p)] - _local_baseline(sig_mv_arr, int(p), float(fs)))
+                for p in peaks
+            ],
+            dtype=np.float64,
+        )
+        mean_abs = float(np.mean(np.abs(amps)))
+        neg_frac = float(np.mean(amps < 0.0))
+        result["R_amp_mV"] = -mean_abs if neg_frac >= 0.75 else mean_abs
 
     if r_count >= 2 and fs > 0.0:
         rr_ms = np.diff(peaks).astype(np.float64) / float(fs) * 1000.0
