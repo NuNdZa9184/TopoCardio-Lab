@@ -14,19 +14,47 @@ from numpy.typing import NDArray
 from scipy.signal import butter, find_peaks, sosfiltfilt
 
 
+def _bandpass_qrs(s: NDArray, fs: float) -> NDArray:
+    """Zero-phase 5–20 Hz Butterworth bandpass filter safe for low fs and short signals."""
+    nyq = 0.5 * float(fs)
+    high_hz = min(20.0, 0.45 * float(fs))
+    low_hz = min(5.0, 0.40 * high_hz)
+    if nyq <= 0.0 or high_hz <= low_hz or low_hz <= 0.0 or high_hz >= nyq:
+        return s
+
+    sos = butter(2, [low_hz / nyq, high_hz / nyq], btype="bandpass", output="sos")
+    min_len = 3 * (2 * sos.shape[0] + 1) + 1
+    if len(s) < min_len:
+        return s
+    try:
+        return sosfiltfilt(sos, s)
+    except ValueError:
+        return s
+
+
+def _local_baseline(s: NDArray, idx: int, fs: float) -> float:
+    """Robust local isoelectric baseline estimated as the median around *idx*."""
+    base_half = max(5, int(round(0.200 * float(fs)))) if fs > 0.0 else max(5, len(s) // 10)
+    b_lo = max(0, idx - base_half)
+    b_hi = min(len(s), idx + base_half + 1)
+    return float(np.median(s[b_lo:b_hi]))
+
+
 def detect_r_peaks(
     signal: NDArray,
     fs: float = 250.0,
-    refractory_ms: float = 220.0,
+    refractory_ms: float = 260.0,
 ) -> NDArray[np.intp]:
-    """Detect R-peaks in a 1-D ECG signal (positive or negative QRS polarity).
+    """Detect R-peaks in a 1-D ECG signal (polarity-independent Pan-Tompkins).
 
-    Uses a zero-phase 5–20 Hz bandpass filter followed by a Pan-Tompkins-style
-    squared-derivative energy envelope and moving-window integration to isolate
-    sharp QRS complexes regardless of lead polarity while suppressing broad ST
-    domes and T waves. Each candidate is then refined to the exact local
-    extremum within ±40 ms on the original signal with dominant-polarity
-    consistency.
+    Pipeline:
+      1. Zero-phase 5–20 Hz bandpass filter (safe for low ``fs`` and short signals).
+      2. First derivative and squaring (highlights steep QRS slopes regardless of sign).
+      3. Moving-window integration (~135 ms, merges RS/rSr' complexes into one pulse).
+      4. Adaptive energy threshold with physiological refractory period (~260 ms).
+      5. Exact local extremum refinement within ±40 ms on the original signal via
+         ``argmax(|x - local_baseline|)`` (with dominant-polarity tie-breaker for
+         symmetric biphasic complexes).
 
     Parameters
     ----------
@@ -35,7 +63,7 @@ def detect_r_peaks(
     fs : float
         Sampling frequency in Hz (samples per second).
     refractory_ms : float
-        Physiological refractory period in milliseconds (default 220 ms).
+        Physiological refractory period in milliseconds (default 260 ms).
 
     Returns
     -------
@@ -43,27 +71,29 @@ def detect_r_peaks(
         1-D integer array of detected R-peak sample indices.
     """
     sig = np.asarray(signal, dtype=np.float64).ravel()
-    if len(sig) < 10 or fs <= 0.0 or float(np.std(sig)) < 1e-12:
+    if len(sig) < 10 or not np.isfinite(fs) or fs <= 0.0 or not np.all(np.isfinite(sig)):
+        return np.array([], dtype=int)
+    if float(np.std(sig)) < 1e-12:
         return np.array([], dtype=int)
 
+    fs_f = float(fs)
     s = sig - float(np.median(sig))
 
-    # Zero-phase 5–20 Hz bandpass filter (suppresses baseline wander, ST domes, T waves)
-    nyq = 0.5 * float(fs)
-    if nyq > 6.0 and len(s) >= 24:
-        low = min(5.0, 0.3 * nyq) / nyq
-        high = min(20.0, 0.85 * nyq) / nyq
-        sos = butter(2, [low, high], btype="bandpass", output="sos")
-        filtered = sosfiltfilt(sos, s)
-    else:
-        filtered = s
+    # 1. Zero-phase 5–20 Hz bandpass filter
+    filtered = _bandpass_qrs(s, fs_f)
 
-    # Polarity-invariant Pan-Tompkins energy envelope (zero phase shift)
+    # 2. Derivative + squaring (polarity-independent QRS energy)
     diff = np.gradient(filtered)
     energy = diff ** 2
-    win = max(3, int(round(0.080 * float(fs))))
+
+    # 3. Moving-window integration (~135 ms, odd kernel for zero phase shift)
+    win = max(3, int(round(0.135 * fs_f)))
     if win % 2 == 0:
         win += 1
+    max_odd = len(energy) if len(energy) % 2 == 1 else max(1, len(energy) - 1)
+    win = min(win, max_odd)
+    if win < 1:
+        return np.array([], dtype=int)
     kernel = np.ones(win, dtype=np.float64) / float(win)
     envelope = np.convolve(energy, kernel, mode="same")
 
@@ -71,18 +101,18 @@ def detect_r_peaks(
     if emax <= 1e-18:
         return np.array([], dtype=int)
 
-    # Adaptive thresholding (handles multi-beat ECGs, extrasystoles/AFib, and sparse impulses)
+    # 4. Adaptive threshold + physiological refractory period
     p99 = float(np.percentile(envelope, 99.0))
     ref = emax if p99 < 0.05 * emax else p99
     base_env = float(np.median(envelope))
     dyn = max(ref - base_env, 1e-18)
     mean_env = float(np.mean(envelope))
-    height_thr = base_env + 0.15 * dyn
+    height_thr = base_env + 0.18 * dyn
     if ref > 3.0 * mean_env:
         height_thr = max(height_thr, 2.0 * mean_env)
-    prom_thr = 0.10 * dyn
+    prom_thr = 0.12 * dyn
 
-    min_distance = max(1, int(round((refractory_ms / 1000.0) * float(fs))))
+    min_distance = max(1, int(round((float(refractory_ms) / 1000.0) * fs_f)))
     cand_peaks, _ = find_peaks(
         envelope,
         distance=min_distance,
@@ -92,19 +122,15 @@ def detect_r_peaks(
     if len(cand_peaks) == 0:
         return np.array([], dtype=int)
 
-    # Refine each candidate to the local extremum within ±40 ms on the original signal
-    half_win = max(1, int(round(0.040 * float(fs))))
-    base_half = max(half_win * 3, int(round(0.120 * float(fs))))
+    # 5. Refine each candidate within ±40 ms on original signal via argmax(|x - baseline|)
+    half_win = max(1, int(round(0.040 * fs_f)))
 
     cand_info = []
     pos_vals = []
     neg_vals = []
     for c in cand_peaks:
         c_idx = int(c)
-        b_lo = max(0, c_idx - base_half)
-        b_hi = min(len(s), c_idx + base_half + 1)
-        loc_base = float(np.median(s[b_lo:b_hi]))
-
+        loc_base = _local_baseline(s, c_idx, fs_f)
         lo = max(0, c_idx - half_win)
         hi = min(len(s), c_idx + half_win + 1)
         seg = s[lo:hi] - loc_base
@@ -118,15 +144,16 @@ def detect_r_peaks(
 
     refined = []
     for lo, seg, pos_amp, neg_amp in cand_info:
-        if dom_pos:
-            rel_idx = int(np.argmin(seg)) if neg_amp > 1.3 * max(pos_amp, 1e-12) else int(np.argmax(seg))
+        if max(pos_amp, neg_amp) > 1.18 * max(min(pos_amp, neg_amp), 1e-12):
+            rel_idx = int(np.argmax(np.abs(seg)))
         else:
-            rel_idx = int(np.argmax(seg)) if pos_amp > 1.3 * max(neg_amp, 1e-12) else int(np.argmin(seg))
+            # Tie-breaker for nearly symmetric biphasic RS complexes
+            rel_idx = int(np.argmax(seg)) if dom_pos else int(np.argmin(seg))
         idx = lo + rel_idx
         score = abs(float(seg[rel_idx]))
         refined.append((idx, score))
 
-    # Enforce refractory distance after refinement
+    # Enforce refractory period after refinement
     refined.sort(key=lambda item: item[0])
     kept: list[int] = []
     kept_scores: list[float] = []
@@ -145,7 +172,7 @@ def compute_hrv_metrics(
     signal_z: NDArray,
     fs: float = 250.0,
     signal_mv: Optional[NDArray] = None,
-    refractory_ms: float = 220.0,
+    refractory_ms: float = 260.0,
 ) -> Dict[str, Any]:
     """Compute classical time-domain HRV metrics and mean R-wave amplitude.
 
@@ -158,7 +185,7 @@ def compute_hrv_metrics(
     signal_mv : NDArray, optional
         Calibrated signal in millivolts (used for peak detection and R amplitude).
     refractory_ms : float
-        Refractory period in milliseconds.
+        Refractory period in milliseconds (default 260 ms).
 
     Returns
     -------
@@ -194,9 +221,12 @@ def compute_hrv_metrics(
         "R_amp_mV": float("nan"),
     }
 
-    if r_count >= 1 and sig_mv_arr is not None:
-        baseline = float(np.median(sig_mv_arr))
-        result["R_amp_mV"] = float(np.mean(sig_mv_arr[peaks] - baseline))
+    if r_count >= 1 and sig_mv_arr is not None and np.all(np.isfinite(sig_mv_arr)):
+        local_amps = [
+            float(sig_mv_arr[int(p)] - _local_baseline(sig_mv_arr, int(p), float(fs)))
+            for p in peaks
+        ]
+        result["R_amp_mV"] = float(np.mean(local_amps))
 
     if r_count >= 2 and fs > 0.0:
         rr_ms = np.diff(peaks).astype(np.float64) / float(fs) * 1000.0

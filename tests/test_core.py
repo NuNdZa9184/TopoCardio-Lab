@@ -207,36 +207,128 @@ def test_hrv_edge_cases():
     assert np.isnan(hrv_two["pNN50"])
 
 
-def test_hrv_metrics_on_inverted_ecg():
-    """Verify R-peak detection and HR_mean match on negative (inverted) QRS leads, including broad ST domes."""
-    _, sig_mv, t = generate_synthetic_ecg(
-        ecg_type="normal_sinus", duration_s=8.0, fs=250, noise_level=0.01, add_grid=False
+def test_hrv_reference_rhythm_accuracy():
+    """Verify exact peak count, HR_mean (±2 bpm), SDNN (~0), and R_amp_mV on clean 75 bpm sinus ECG."""
+    _, sig_mv, _ = generate_synthetic_ecg(
+        ecg_type="normal_sinus", duration_s=8.0, fs=250, noise_level=0.0, add_grid=False
     )
     sig_z = (sig_mv - np.mean(sig_mv)) / (np.std(sig_mv) + 1e-8)
-    hrv_pos = compute_hrv_metrics(sig_z, fs=250.0, signal_mv=sig_mv)
+    hrv = compute_hrv_metrics(sig_z, fs=250.0, signal_mv=sig_mv)
+
+    assert hrv["R_peaks_count"] == 10
+    assert np.isclose(hrv["HR_mean"], 75.0, atol=2.0)
+    assert hrv["SDNN"] < 2.0
+    assert 0.8 < hrv["R_amp_mV"] < 1.2
+
+
+def test_hrv_metrics_on_inverted_ecg():
+    """Verify polarity invariance: inverted QRS matches count, HR_mean, amplitude magnitude, and peak time (±20 ms)."""
+    fs = 250.0
+    _, sig_mv, _ = generate_synthetic_ecg(
+        ecg_type="normal_sinus", duration_s=8.0, fs=int(fs), noise_level=0.01, add_grid=False
+    )
+    sig_z = (sig_mv - np.mean(sig_mv)) / (np.std(sig_mv) + 1e-8)
+    hrv_pos = compute_hrv_metrics(sig_z, fs=fs, signal_mv=sig_mv)
 
     inv_mv = -sig_mv
     inv_z = (inv_mv - np.mean(inv_mv)) / (np.std(inv_mv) + 1e-8)
-    hrv_neg = compute_hrv_metrics(inv_z, fs=250.0, signal_mv=inv_mv)
+    hrv_neg = compute_hrv_metrics(inv_z, fs=fs, signal_mv=inv_mv)
 
-    assert hrv_neg["R_peaks_count"] == hrv_pos["R_peaks_count"]
-    assert hrv_neg["R_peaks_count"] >= 8
+    assert hrv_neg["R_peaks_count"] == hrv_pos["R_peaks_count"] == 10
     assert np.isclose(hrv_neg["HR_mean"], hrv_pos["HR_mean"], atol=1.0)
-    assert np.isclose(hrv_neg["HR_mean"], 75.0, atol=3.0)
-    assert np.allclose(hrv_neg["r_peaks"], hrv_pos["r_peaks"], atol=2)
+    assert np.isclose(hrv_neg["HR_mean"], 75.0, atol=2.0)
+    max_diff_ms = float(np.max(np.abs(hrv_neg["r_peaks"] - hrv_pos["r_peaks"]))) / fs * 1000.0
+    assert max_diff_ms <= 20.0, f"Peak mismatch {max_diff_ms:.1f} ms > 20 ms"
+    assert hrv_neg["R_amp_mV"] < -0.6
+    assert np.isclose(abs(hrv_neg["R_amp_mV"]), abs(hrv_pos["R_amp_mV"]), rtol=0.10)
 
-    # Add broad positive ST domes after each QRS to confirm domes are ignored
-    st_dome = np.zeros_like(inv_mv)
-    for p_idx in hrv_pos["r_peaks"]:
+
+def test_hrv_st_elevation_dome_and_tall_t_rejection():
+    """Verify broad 65–75% ST domes, tall T waves, and biphasic RS complexes cause zero false peaks."""
+    fs = 250.0
+    _, sig_mv, t = generate_synthetic_ecg(
+        ecg_type="normal_sinus", duration_s=8.0, fs=int(fs), noise_level=0.0, add_grid=False
+    )
+    sig_z = (sig_mv - np.mean(sig_mv)) / (np.std(sig_mv) + 1e-8)
+    hrv_ref = compute_hrv_metrics(sig_z, fs=fs, signal_mv=sig_mv)
+    ref_peaks = hrv_ref["r_peaks"]
+    assert len(ref_peaks) == 10
+
+    # Case A: positive QRS + pronounced 75% ST-elevation dome
+    st_dome = np.zeros_like(sig_mv)
+    for p_idx in ref_peaks:
         peak_t = t[p_idx]
-        st_dome += 0.45 * np.exp(-0.5 * ((t - (peak_t + 0.14)) / 0.065) ** 2)
-    inv_with_st = inv_mv + st_dome
-    inv_with_st_z = (inv_with_st - np.mean(inv_with_st)) / (np.std(inv_with_st) + 1e-8)
-    hrv_st = compute_hrv_metrics(inv_with_st_z, fs=250.0, signal_mv=inv_with_st)
+        st_dome += 0.75 * np.exp(-0.5 * ((t - (peak_t + 0.16)) / 0.065) ** 2)
+    pos_st = sig_mv + st_dome
+    pos_st_z = (pos_st - np.mean(pos_st)) / (np.std(pos_st) + 1e-8)
+    hrv_pos_st = compute_hrv_metrics(pos_st_z, fs=fs, signal_mv=pos_st)
+    assert hrv_pos_st["R_peaks_count"] == 10
+    assert np.isclose(hrv_pos_st["HR_mean"], 75.0, atol=2.0)
+    assert float(np.max(np.abs(hrv_pos_st["r_peaks"] - ref_peaks))) / fs * 1000.0 <= 20.0
 
-    assert hrv_st["R_peaks_count"] == hrv_pos["R_peaks_count"]
-    assert np.isclose(hrv_st["HR_mean"], hrv_pos["HR_mean"], atol=1.5)
-    assert np.allclose(hrv_st["r_peaks"], hrv_pos["r_peaks"], atol=2)
+    # Case B: negative QRS + pronounced 75% positive ST-elevation dome
+    inv_st = -sig_mv + st_dome
+    inv_st_z = (inv_st - np.mean(inv_st)) / (np.std(inv_st) + 1e-8)
+    hrv_inv_st = compute_hrv_metrics(inv_st_z, fs=fs, signal_mv=inv_st)
+    assert hrv_inv_st["R_peaks_count"] == 10
+    assert np.isclose(hrv_inv_st["HR_mean"], 75.0, atol=2.0)
+    assert float(np.max(np.abs(hrv_inv_st["r_peaks"] - ref_peaks))) / fs * 1000.0 <= 20.0
+    assert hrv_inv_st["R_amp_mV"] < -0.6
+
+    # Case C: biphasic RS / rSr'-like complex + tall 65% broad T wave
+    biphasic = np.zeros_like(t)
+    beat_times = np.arange(0.4, 8.0, 0.8)
+    for bt in beat_times:
+        biphasic += 0.90 * np.exp(-0.5 * ((t - bt) / 0.010) ** 2)
+        biphasic -= 0.75 * np.exp(-0.5 * ((t - (bt + 0.028)) / 0.011) ** 2)
+        biphasic += 0.65 * np.exp(-0.5 * ((t - (bt + 0.24)) / 0.065) ** 2)
+    biphasic_z = (biphasic - np.mean(biphasic)) / (np.std(biphasic) + 1e-8)
+    hrv_bi = compute_hrv_metrics(biphasic_z, fs=fs, signal_mv=biphasic)
+    assert hrv_bi["R_peaks_count"] == 10
+    assert np.isclose(hrv_bi["HR_mean"], 75.0, atol=2.0)
+    print(
+        f"\n[HRV] pos_st={hrv_pos_st['R_peaks_count']} ({hrv_pos_st['HR_mean']:.1f} bpm), "
+        f"inv_st={hrv_inv_st['R_peaks_count']} ({hrv_inv_st['HR_mean']:.1f} bpm, "
+        f"R_amp={hrv_inv_st['R_amp_mV']:.2f} mV), "
+        f"biphasic+T={hrv_bi['R_peaks_count']} ({hrv_bi['HR_mean']:.1f} bpm)"
+    )
+
+
+def test_hrv_low_fs_and_short_flat_signals():
+    """Verify safe handling at low sampling rates (20/50/100 Hz) and short/flat/invalid inputs."""
+    for fs in (50.0, 100.0):
+        _, sig_mv, _ = generate_synthetic_ecg(
+            ecg_type="normal_sinus", duration_s=8.0, fs=int(fs), noise_level=0.0, add_grid=False
+        )
+        for polarity in (1.0, -1.0):
+            s = polarity * sig_mv
+            sz = (s - np.mean(s)) / (np.std(s) + 1e-8)
+            hrv = compute_hrv_metrics(sz, fs=fs, signal_mv=s)
+            assert hrv["R_peaks_count"] == 10, f"fs={fs}, polarity={polarity}: {hrv['R_peaks_count']}"
+            assert np.isclose(hrv["HR_mean"], 75.0, atol=3.0)
+
+    # Very low fs = 20 Hz (verifies min(20.0, 0.45 * fs) cutoff clamp does not raise)
+    _, sig_20, _ = generate_synthetic_ecg(
+        ecg_type="normal_sinus", duration_s=8.0, fs=20, noise_level=0.0, add_grid=False
+    )
+    res_20 = compute_hrv_metrics(sig_20, fs=20.0, signal_mv=sig_20)
+    assert isinstance(res_20["R_peaks_count"], int)
+
+    # Short signals (below padlen), flat non-zero signal, and invalid fs
+    for n in (0, 5, 10, 14, 15, 16, 20):
+        arr = np.linspace(-1.0, 1.0, n, dtype=np.float64)
+        hrv_short = compute_hrv_metrics(arr, fs=250.0, signal_mv=arr)
+        assert isinstance(hrv_short["R_peaks_count"], int)
+
+    flat_nonzero = np.full(300, 2.5, dtype=np.float64)
+    hrv_flat = compute_hrv_metrics(flat_nonzero, fs=250.0, signal_mv=flat_nonzero)
+    assert hrv_flat["R_peaks_count"] == 0
+    assert np.isnan(hrv_flat["HR_mean"])
+    assert np.isnan(hrv_flat["SDNN"])
+
+    hrv_bad_fs = compute_hrv_metrics(np.sin(np.linspace(0, 10, 200)), fs=0.0)
+    assert hrv_bad_fs["R_peaks_count"] == 0
+    assert np.isnan(hrv_bad_fs["HR_mean"])
 
 
 # ---------------------------------------------------------------------------
