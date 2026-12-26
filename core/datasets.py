@@ -22,13 +22,22 @@ PROJECT_ROOT = os.path.dirname(BASE_DIR)
 
 
 def resource_path(relative_path: str) -> str:
-    """Resolve an absolute path to a resource file for development and PyInstaller bundles."""
-    try:
-        base_path = sys._MEIPASS  # PyInstaller runtime temporary directory
-    except Exception:
-        base_path = PROJECT_ROOT
+    """Resolve an absolute path to a read-only resource for dev and PyInstaller bundles.
 
-    target = os.path.join(base_path, relative_path)
+    In PyInstaller 6+ ``--onedir`` builds, bundled assets live under ``sys._MEIPASS``
+    (typically ``_internal/``). Falls back to the executable directory (allowing optional
+    user-placed ``samples/``) and then the current working directory.
+    """
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        meipass = getattr(sys, "_MEIPASS", exe_dir)
+        for base in (meipass, exe_dir, os.getcwd()):
+            candidate = os.path.join(base, relative_path)
+            if os.path.exists(candidate):
+                return candidate
+        return os.path.join(meipass, relative_path)
+
+    target = os.path.join(PROJECT_ROOT, relative_path)
     if os.path.exists(target):
         return target
     # Fallback to checking from current working directory
@@ -36,6 +45,52 @@ def resource_path(relative_path: str) -> str:
     if os.path.exists(cwd_path):
         return cwd_path
     return target
+
+
+def _is_dir_writable(directory: str) -> bool:
+    """Return True if *directory* exists (or can be created) and accepts file writes."""
+    if not directory:
+        return False
+    probe_path = os.path.join(directory, f".write_test_{os.getpid()}")
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with open(probe_path, "wb") as fh:
+            fh.write(b"ok")
+        os.remove(probe_path)
+        return True
+    except OSError:
+        try:
+            if os.path.exists(probe_path):
+                os.remove(probe_path)
+        except OSError:
+            pass
+        return False
+
+
+def user_data_path(relative_path: str) -> str:
+    """Resolve a writable path for persistent user data (presets, caches).
+
+    In development mode, keeps files in ``PROJECT_ROOT``. In PyInstaller frozen
+    mode, prefers the directory next to ``sys.executable`` (never ``_internal``)
+    and falls back to ``%APPDATA%/TopoCardioLab`` (or ``~/.config/TopoCardioLab``)
+    when the installation folder is write-protected.
+    """
+    if not getattr(sys, "frozen", False):
+        return os.path.join(PROJECT_ROOT, relative_path)
+
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    if _is_dir_writable(exe_dir):
+        return os.path.join(exe_dir, relative_path)
+
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.join(
+            os.path.expanduser("~"), "AppData", "Roaming"
+        )
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
+            os.path.expanduser("~"), ".config"
+        )
+    return os.path.join(base, "TopoCardioLab", relative_path)
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +268,8 @@ def load_mitbih_record(
             "Install it with:  pip install wfdb"
         ) from exc
 
+    if not os.path.isabs(cache_dir) and getattr(sys, "frozen", False):
+        cache_dir = user_data_path(cache_dir)
     os.makedirs(cache_dir, exist_ok=True)
     local_path = os.path.join(cache_dir, record_name)
 
@@ -359,7 +416,7 @@ def discover_sample_scans(samples_dir: str = "samples") -> List[dict]:
 def load_user_presets(filepath: str = "user_presets.json") -> List[dict]:
     """Load user-defined presets from JSON file."""
     if not os.path.isabs(filepath):
-        filepath = resource_path(filepath)
+        filepath = user_data_path(filepath)
     if not os.path.isfile(filepath):
         return []
     try:
@@ -373,7 +430,7 @@ def load_user_presets(filepath: str = "user_presets.json") -> List[dict]:
 def save_user_preset(preset_dict: dict, filepath: str = "user_presets.json") -> None:
     """Save or update a user preset in JSON file."""
     if not os.path.isabs(filepath):
-        filepath = resource_path(filepath)
+        filepath = user_data_path(filepath)
     existing = load_user_presets(filepath)
     # Deduplicate by label
     label = preset_dict.get("label", "")

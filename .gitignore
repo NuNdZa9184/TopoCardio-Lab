@@ -12,8 +12,11 @@ env/
 # Build and distribution
 dist/
 build/
+release/
 *.spec
+!TopoCardioLab.spec
 *.exe
+*.zip
 
 # Local datasets and user-specific configurations
 user_presets.json

@@ -129,8 +129,13 @@ def load_app_icon() -> Optional[QIcon]:
             if not icon.isNull():
                 return icon
 
-    svg_path = resource_path("TopoCardio_Lab_icon.svg")
-    if os.path.isfile(svg_path):
+    svg_path = None
+    for rel_svg in ("assets/icon.svg", "TopoCardio_Lab_icon.svg"):
+        candidate = resource_path(rel_svg)
+        if os.path.isfile(candidate):
+            svg_path = candidate
+            break
+    if svg_path is not None:
         try:
             from PySide6.QtSvg import QSvgRenderer
 

@@ -42,6 +42,7 @@ from core.datasets import (
     load_user_presets,
     save_user_preset,
     resource_path,
+    user_data_path,
 )
 
 
@@ -718,3 +719,67 @@ def test_resource_path():
     p = resource_path("README.md")
     assert os.path.isabs(p)
     assert os.path.isfile(p)
+
+
+def test_frozen_resource_and_user_data_paths(monkeypatch, tmp_path):
+    """Verify PyInstaller 6+ frozen-mode path separation (_internal vs exe dir / APPDATA)."""
+    import sys
+    import core.datasets as ds
+
+    app_dir = tmp_path / "app"
+    internal_dir = app_dir / "_internal"
+    assets_dir = internal_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    icon_file = assets_dir / "icon.ico"
+    icon_file.write_bytes(b"ico")
+    fake_exe = app_dir / "TopoCardioLab.exe"
+    fake_exe.write_bytes(b"exe")
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(internal_dir), raising=False)
+    monkeypatch.setattr(sys, "executable", str(fake_exe))
+
+    # Read-only bundled resource resolves into _internal (_MEIPASS)
+    assert os.path.normpath(resource_path("assets/icon.ico")) == os.path.normpath(str(icon_file))
+
+    # Writable user data resolves next to TopoCardioLab.exe, never inside _internal
+    presets_path = user_data_path("user_presets.json")
+    assert os.path.normpath(presets_path) == os.path.normpath(str(app_dir / "user_presets.json"))
+    assert "_internal" not in os.path.relpath(presets_path, app_dir)
+
+    save_user_preset({"label": "FrozenPreset", "tau": 6})
+    assert (app_dir / "user_presets.json").is_file()
+    assert not (internal_dir / "user_presets.json").exists()
+    loaded = load_user_presets()
+    assert len(loaded) == 1 and loaded[0]["label"] == "FrozenPreset"
+
+    # When exe dir is write-protected, fall back to %APPDATA%/TopoCardioLab on Windows
+    roaming = tmp_path / "roaming"
+    monkeypatch.setattr(ds, "_is_dir_writable", lambda _d: False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("APPDATA", str(roaming))
+    fallback_path = user_data_path("user_presets.json")
+    assert os.path.normpath(fallback_path) == os.path.normpath(
+        str(roaming / "TopoCardioLab" / "user_presets.json")
+    )
+
+
+def test_main_ensure_stdio_redirects_none(monkeypatch):
+    """Verify main._ensure_stdio safely replaces None stdout/stderr in windowed builds."""
+    import sys
+    import main as app_main
+
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    app_main._ensure_stdio()
+    assert sys.stdout is not None and sys.stderr is not None
+    out_stream = sys.stdout
+    err_stream = sys.stderr
+    try:
+        out_stream.write("windowed stdout ok\n")
+        err_stream.write("windowed stderr ok\n")
+        out_stream.flush()
+        err_stream.flush()
+    finally:
+        out_stream.close()
+        err_stream.close()

@@ -93,6 +93,8 @@ TopoCardio-Lab/
 ├── LICENSE                     # Лицензия (MIT)
 ├── main.py                     # Главная точка входа (с консолью для отладки)
 ├── TopoCardioLab.pyw           # Запуск без консольного окна на Windows (pythonw)
+├── TopoCardioLab.spec          # Конфигурация сборки PyInstaller 6+ (--onedir --windowed)
+├── build_release.bat           # Скрипт сборки .exe и упаковки release/TopoCardioLab-win64.zip
 ├── run.bat                     # Скрипт быстрого запуска без консоли для Windows
 └── TopoCardio_Lab_icon.svg     # Исходная векторная иконка приложения
 ```
@@ -124,6 +126,28 @@ python -m pytest tests/ -v
 cd /d F:\TopoCardioLab
 python main.py
 ```
+
+---
+
+## 📦 Сборка `.exe`-релиза (Windows)
+
+Для воспроизводимой сборки автономного Windows-приложения через PyInstaller 6+ (`--onedir --windowed`, без окна консоли):
+
+```cmd
+build_release.bat
+```
+
+Или вручную:
+
+```cmd
+python -m PyInstaller --noconfirm --clean TopoCardioLab.spec
+```
+
+Результаты сборки (папки `build/`, `dist/`, `release/` исключены из Git):
+- Исполняемый файл: `dist\TopoCardioLab\TopoCardioLab.exe` (ресурсы находятся в `dist\TopoCardioLab\_internal\`).
+- Архив для GitHub Releases: `release\TopoCardioLab-win64.zip`.
+
+В собранном приложении пользовательские пресеты (`user_presets.json`) сохраняются рядом с `TopoCardioLab.exe` (а если папка защищена от записи — в `%APPDATA%\TopoCardioLab\user_presets.json`). Логи неожиданных ошибок пишутся в `%TEMP%\topocardio_lab.log`.
 
 ---
 
